@@ -1,0 +1,6 @@
+{
+  "name": "CashBack",
+  "description": "个人多平台 CPS 转链机器人与私有佣金账本，支持公开极速转链、移动优先 PWA、iOS 快捷指令与多平台联盟隔离。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
