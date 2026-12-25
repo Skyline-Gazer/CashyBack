@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {bindWorkerContext} from '../server/db/context.ts';
 import {ensureSchemaAndSeed} from '../server/db/database.ts';
+import {isJdConfigured, parseJdConfig} from '../server/config/jdConfig.ts';
+import {mapJdPromotionBusinessError} from '../server/providers/jdPromotion.ts';
 import {buildJdSignature} from '../server/providers/jdProvider.ts';
 import {ProviderRegistry} from '../server/providers/registry.ts';
 import {
@@ -53,6 +55,25 @@ export async function runContractTests(envIn?: Env) {
     'TEST_SECRET'
   );
   assert.match(sig, /^[A-F0-9]{32}$/);
+
+  const socialCfg = parseJdConfig(
+    JSON.stringify({appKey: 'k', appSecret: 's', promotionMode: 'social'})
+  );
+  assert.ok(socialCfg);
+  assert.equal(isJdConfigured(socialCfg), true);
+
+  const commonIncomplete = parseJdConfig(
+    JSON.stringify({appKey: 'k', appSecret: 's', promotionMode: 'common'})
+  );
+  assert.ok(commonIncomplete);
+  assert.equal(isJdConfigured(commonIncomplete), false);
+
+  const perm = mapJdPromotionBusinessError('jd.union.open.promotion.bysubunionid.get', {
+    code: 2001706,
+    message: '无 sceneId 权限',
+  });
+  assert.equal(perm.code, 'PROVIDER_PERMISSION_DENIED');
+  assert.match(perm.nextStep, /bysubunionid/);
 
   const forbidden = detectForbiddenAttributionKeys({
     text: 'https://demo-mall.example/item/10086',

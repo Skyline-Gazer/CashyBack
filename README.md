@@ -59,16 +59,20 @@ pnpm dev
 |------|------|------|
 | `appKey` | 是 | 京东联盟开放平台应用 Key |
 | `appSecret` | 是 | 应用 Secret（仅 Worker Secret，不入库/不入前端） |
-| `siteId` | 是（转链） | 联盟后台「推广管理 → 网站/APP 管理」中的站点 ID；`jd.union.open.promotion.common.get` 的 `promotionCodeReq.siteId` 为官方要求 |
+| `promotionMode` | 否 | 默认 `social`（导购/PWA，`bysubunionid.get`）；`common` 为网站/APP `common.get` |
+| `sceneId` | 否 | social 模式默认 `2`（单品链接）；`1` 仅联盟商品 ID/链接，**勿把 SKU 当联盟商品 ID** |
+| `siteId` | common 必填 | 仅 `promotionMode=common` 时需要网站/APP 站点 ID |
 | `positionId` | 否 | 可选推广位 ID |
 
 - **网关**：`https://api.jd.com/routerjson`
 - **签名**：系统参数 MD5（`sign_method=md5`），参数名 `360buy_param_json`
-- **转链接口**：`jd.union.open.promotion.common.get`
+- **转链（默认）**：`jd.union.open.promotion.bysubunionid.get` — `materialId` + `chainType=1` + `sceneId`；优先使用返回 **clickURL**
+- **转链（兼容）**：`jd.union.open.promotion.common.get`（需 `promotionMode=common` + `siteId`）
 - **订单行查询**：`jd.union.open.order.row.query`（按更新时间增量、`pageIndex` 分页）
+- 接口返回推广链接 **不代表** 佣金已结算；计佣以联盟订单与结算规则为准。
 - 未配置 `JD_CONFIG` 时应用可正常启动，京东转链返回 `PROVIDER_NOT_CONFIGURED`；Cron 同步自动跳过。
 
-参考：[京东联盟开放平台](https://jos.jd.com/jdunion)、[宙斯 API 文档入口](https://union.jd.com/openplatform/api/10421)
+参考：[bysubunionid.get（宙斯）](https://jos.jd.com/apilist?apiGroupId=531&apiId=15157&apiName=jd.union.open.promotion.bysubunionid.get)、[京东联盟开放平台](https://union.jd.com/openplatform/api/v2?apiName=jd.union.open.promotion.bysubunionid.get)
 
 ## Cloudflare 资源
 

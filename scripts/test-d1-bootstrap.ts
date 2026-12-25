@@ -26,7 +26,12 @@ export async function bootstrapTestD1(): Promise<Env> {
     ...proxy.env,
     ENVIRONMENT: 'development',
     SANDBOX_ENABLED: 'true',
-    JD_CONFIG: JSON.stringify({appKey: 'TEST', appSecret: 'TEST_SECRET', siteId: '999'}),
+    JD_CONFIG: JSON.stringify({
+      appKey: 'TEST',
+      appSecret: 'TEST_SECRET',
+      promotionMode: 'social',
+      sceneId: 2,
+    }),
   };
   return cachedEnv;
 }
