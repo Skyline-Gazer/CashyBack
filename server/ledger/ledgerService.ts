@@ -1,4 +1,4 @@
-import crypto from 'crypto';
+import {randomBytes} from 'node:crypto';
 import type {
   ConversionRecordDTO,
   DataOrigin,
@@ -8,7 +8,7 @@ import type {
   PlatformId,
   SyncStateDTO,
 } from '../../src/shared/contracts.ts';
-import {getDb} from '../db/database.ts';
+import {getDb} from '../db/context.ts';
 import type {NormalizedSyncedOrder} from '../providers/types.ts';
 
 export interface RecordConversionInput {
@@ -27,102 +27,73 @@ export interface RecordConversionInput {
   latencyMs: number;
 }
 
-export function recordConversion(input: RecordConversionInput): string {
+export async function recordConversion(input: RecordConversionInput): Promise<string> {
   const db = getDb();
-  const id = `c_${crypto.randomBytes(8).toString('hex')}`;
-  db.prepare(
-    `INSERT INTO conversions (
+  const id = `c_${randomBytes(8).toString('hex')}`;
+  await db
+    .prepare(
+      `INSERT INTO conversions (
       id, request_id, platform, source, material_summary, material_id,
       original_url, promotion_url, deep_link, status, error_code,
       estimated_commission_minor, currency, latency_ms, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    input.requestId,
-    input.platform,
-    input.source,
-    input.materialSummary,
-    input.materialId ?? null,
-    input.originalUrl ?? null,
-    input.promotionUrl ?? null,
-    input.deepLink ?? null,
-    input.status,
-    input.errorCode ?? null,
-    input.estimatedCommissionMinor ?? null,
-    input.currency ?? 'CNY',
-    Math.max(0, Math.round(input.latencyMs)),
-    new Date().toISOString()
-  );
+    )
+    .bind(
+      id,
+      input.requestId,
+      input.platform,
+      input.source,
+      input.materialSummary,
+      input.materialId ?? null,
+      input.originalUrl ?? null,
+      input.promotionUrl ?? null,
+      input.deepLink ?? null,
+      input.status,
+      input.errorCode ?? null,
+      input.estimatedCommissionMinor ?? null,
+      input.currency ?? 'CNY',
+      Math.max(0, Math.round(input.latencyMs)),
+      new Date().toISOString()
+    )
+    .run();
   return id;
 }
 
-/**
- * Idempotently upserts synced orders keyed by (provider_id, provider_order_line_id).
- * Re-syncing the same order never duplicates revenue; status/amount changes append to order_adjustments.
- */
-export function upsertSyncedOrders(
+export async function upsertSyncedOrders(
   providerId: PlatformId,
   orders: NormalizedSyncedOrder[]
-): {upsertedCount: number; adjustedCount: number} {
+): Promise<{upsertedCount: number; adjustedCount: number}> {
   const db = getDb();
   const now = new Date().toISOString();
-
-  const selectExisting = db.prepare(`
-    SELECT id, normalized_status, estimated_commission_minor, settled_commission_minor, paid_amount_minor
-    FROM orders
-    WHERE provider_id = ? AND provider_order_line_id = ?
-  `);
-
-  const insertOrder = db.prepare(`
-    INSERT INTO orders (
-      provider_id, provider_order_id, provider_order_line_id, source, item_title, sku_id,
-      raw_status, normalized_status, paid_amount_minor, estimated_commission_minor,
-      settled_commission_minor, currency, scale, ordered_at, settled_at,
-      raw_summary_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const updateOrder = db.prepare(`
-    UPDATE orders SET
-      item_title = ?,
-      raw_status = ?,
-      normalized_status = ?,
-      paid_amount_minor = ?,
-      estimated_commission_minor = ?,
-      settled_commission_minor = ?,
-      settled_at = ?,
-      raw_summary_json = ?,
-      updated_at = ?
-    WHERE id = ?
-  `);
-
-  const insertAdjustment = db.prepare(`
-    INSERT INTO order_adjustments (
-      order_id, provider_id, provider_order_line_id,
-      previous_status, new_status,
-      previous_estimated_minor, new_estimated_minor,
-      previous_settled_minor, new_settled_minor,
-      reason, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
   let upsertedCount = 0;
   let adjustedCount = 0;
 
-  const tx = db.transaction(() => {
-    for (const order of orders) {
-      const existing = selectExisting.get(providerId, order.providerOrderLineId) as
-        | {
-            id: number;
-            normalized_status: string;
-            estimated_commission_minor: number;
-            settled_commission_minor: number;
-            paid_amount_minor: number;
-          }
-        | undefined;
+  for (const order of orders) {
+    const existing = await db
+      .prepare(
+        `SELECT id, normalized_status, estimated_commission_minor, settled_commission_minor, paid_amount_minor
+         FROM orders WHERE provider_id = ? AND provider_order_line_id = ?`
+      )
+      .bind(providerId, order.providerOrderLineId)
+      .first<{
+        id: number;
+        normalized_status: string;
+        estimated_commission_minor: number;
+        settled_commission_minor: number;
+        paid_amount_minor: number;
+      }>();
 
-      if (!existing) {
-        insertOrder.run(
+    if (!existing) {
+      await db
+        .prepare(
+          `INSERT INTO orders (
+          provider_id, provider_order_id, provider_order_line_id, source, item_title, sku_id,
+          raw_status, normalized_status, paid_amount_minor, estimated_commission_minor,
+          settled_commission_minor, currency, scale, ordered_at, settled_at,
+          raw_summary_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
           providerId,
           order.providerOrderId,
           order.providerOrderLineId,
@@ -141,17 +112,26 @@ export function upsertSyncedOrders(
           JSON.stringify(order.rawSummary),
           now,
           now
-        );
-        upsertedCount += 1;
-      } else {
-        const changed =
-          existing.normalized_status !== order.normalizedStatus ||
-          existing.estimated_commission_minor !== order.estimatedCommissionMinor ||
-          existing.settled_commission_minor !== order.settledCommissionMinor ||
-          existing.paid_amount_minor !== order.paidAmountMinor;
+        )
+        .run();
+      upsertedCount += 1;
+    } else {
+      const changed =
+        existing.normalized_status !== order.normalizedStatus ||
+        existing.estimated_commission_minor !== order.estimatedCommissionMinor ||
+        existing.settled_commission_minor !== order.settledCommissionMinor ||
+        existing.paid_amount_minor !== order.paidAmountMinor;
 
-        if (changed) {
-          updateOrder.run(
+      if (changed) {
+        await db
+          .prepare(
+            `UPDATE orders SET
+          item_title = ?, raw_status = ?, normalized_status = ?,
+          paid_amount_minor = ?, estimated_commission_minor = ?, settled_commission_minor = ?,
+          settled_at = ?, raw_summary_json = ?, updated_at = ?
+         WHERE id = ?`
+          )
+          .bind(
             order.itemTitle,
             order.rawStatus,
             order.normalizedStatus,
@@ -162,14 +142,25 @@ export function upsertSyncedOrders(
             JSON.stringify(order.rawSummary),
             now,
             existing.id
-          );
+          )
+          .run();
 
-          const reason =
-            typeof order.rawSummary.adjustment === 'string'
-              ? order.rawSummary.adjustment
-              : `状态/佣金变更：${existing.normalized_status} → ${order.normalizedStatus}`;
+        const reason =
+          typeof order.rawSummary.adjustment === 'string'
+            ? order.rawSummary.adjustment
+            : `状态/佣金变更：${existing.normalized_status} → ${order.normalizedStatus}`;
 
-          insertAdjustment.run(
+        await db
+          .prepare(
+            `INSERT INTO order_adjustments (
+            order_id, provider_id, provider_order_line_id,
+            previous_status, new_status,
+            previous_estimated_minor, new_estimated_minor,
+            previous_settled_minor, new_settled_minor,
+            reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
             existing.id,
             providerId,
             order.providerOrderLineId,
@@ -181,18 +172,17 @@ export function upsertSyncedOrders(
             order.settledCommissionMinor,
             reason,
             now
-          );
-          adjustedCount += 1;
-        }
+          )
+          .run();
+        adjustedCount += 1;
       }
     }
-  });
+  }
 
-  tx();
   return {upsertedCount, adjustedCount};
 }
 
-export function recordSyncRun(params: {
+export async function recordSyncRun(params: {
   providerId: PlatformId;
   source: DataOrigin;
   windowStart: string;
@@ -203,17 +193,17 @@ export function recordSyncRun(params: {
   upsertedCount: number;
   adjustedCount: number;
   errorMessage?: string | null;
-}): SyncStateDTO {
+}): Promise<SyncStateDTO> {
   const db = getDb();
   const createdAt = new Date().toISOString();
-  const info = db
+  const info = await db
     .prepare(
       `INSERT INTO sync_state (
         provider_id, source, window_start, window_end, watermark,
         status, fetched_count, upserted_count, adjusted_count, error_message, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(
+    .bind(
       params.providerId,
       params.source,
       params.windowStart,
@@ -225,10 +215,11 @@ export function recordSyncRun(params: {
       params.adjustedCount,
       params.errorMessage ?? null,
       createdAt
-    );
+    )
+    .run();
 
   return {
-    id: Number(info.lastInsertRowid),
+    id: Number(info.meta.last_row_id),
     providerId: params.providerId,
     source: params.source,
     windowStart: params.windowStart,
@@ -243,16 +234,12 @@ export function recordSyncRun(params: {
   };
 }
 
-/**
- * Aggregates ledger totals strictly separated by currency and dataOrigin (provider_api vs sandbox_test).
- * Uses integer minor-unit sums only (never binary floating point).
- */
-export function getLedgerSummary(filters: {
+export async function getLedgerSummary(filters: {
   origin: DataOrigin;
   platform?: PlatformId | 'all';
   from?: string;
   to?: string;
-}): LedgerTotalsByCurrency[] {
+}): Promise<LedgerTotalsByCurrency[]> {
   const db = getDb();
   const clauses: string[] = ['source = ?'];
   const args: unknown[] = [filters.origin];
@@ -270,7 +257,8 @@ export function getLedgerSummary(filters: {
     args.push(filters.to);
   }
 
-  const rows = db
+  const where = clauses.join(' AND ');
+  const rows = await db
     .prepare(
       `SELECT
         currency,
@@ -281,26 +269,28 @@ export function getLedgerSummary(filters: {
         COALESCE(SUM(CASE WHEN normalized_status = 'settled' THEN settled_commission_minor ELSE 0 END), 0) AS settled_minor,
         COALESCE(SUM(CASE WHEN normalized_status = 'invalidated' THEN paid_amount_minor ELSE 0 END), 0) AS invalidated_minor
       FROM orders
-      WHERE ${clauses.join(' AND ')}
+      WHERE ${where}
       GROUP BY currency, scale`
     )
-    .all(...args) as Array<{
-    currency: string;
-    scale: number;
-    order_count: number;
-    estimated_minor: number;
-    pending_minor: number;
-    settled_minor: number;
-    invalidated_minor: number;
-  }>;
+    .bind(...args)
+    .all<{
+      currency: string;
+      scale: number;
+      order_count: number;
+      estimated_minor: number;
+      pending_minor: number;
+      settled_minor: number;
+      invalidated_minor: number;
+    }>();
 
-  const syncRow = db
+  const syncRow = await db
     .prepare(
       `SELECT MAX(created_at) AS last_synced FROM sync_state WHERE source = ? AND status = 'success'`
     )
-    .get(filters.origin) as {last_synced: string | null} | undefined;
+    .bind(filters.origin)
+    .first<{last_synced: string | null}>();
 
-  if (rows.length === 0) {
+  if (rows.results.length === 0) {
     return [
       {
         currency: 'CNY',
@@ -316,7 +306,7 @@ export function getLedgerSummary(filters: {
     ];
   }
 
-  return rows.map((r) => ({
+  return rows.results.map((r) => ({
     currency: r.currency,
     scale: r.scale,
     estimatedMinor: r.estimated_minor,
@@ -329,12 +319,12 @@ export function getLedgerSummary(filters: {
   }));
 }
 
-export function listOrders(filters: {
+export async function listOrders(filters: {
   origin: DataOrigin;
   platform?: PlatformId | 'all';
   status?: OrderNormalizedStatus | 'all';
   limit?: number;
-}): OrderRecordDTO[] {
+}): Promise<OrderRecordDTO[]> {
   const db = getDb();
   const clauses: string[] = ['o.source = ?'];
   const args: unknown[] = [filters.origin];
@@ -351,7 +341,7 @@ export function listOrders(filters: {
   const limit = Math.min(Math.max(filters.limit ?? 100, 1), 500);
   args.push(limit);
 
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT
         o.*,
@@ -361,9 +351,10 @@ export function listOrders(filters: {
       ORDER BY o.ordered_at DESC, o.id DESC
       LIMIT ?`
     )
-    .all(...args) as Array<Record<string, unknown>>;
+    .bind(...args)
+    .all<Record<string, unknown>>();
 
-  return rows.map((r) => ({
+  return rows.results.map((r) => ({
     id: Number(r.id),
     providerId: r.provider_id as PlatformId,
     providerOrderId: String(r.provider_order_id),
@@ -385,11 +376,11 @@ export function listOrders(filters: {
   }));
 }
 
-export function listConversions(filters: {
+export async function listConversions(filters: {
   platform?: PlatformId | 'all';
   status?: 'converted' | 'failed' | 'ambiguous' | 'all';
   limit?: number;
-}): ConversionRecordDTO[] {
+}): Promise<ConversionRecordDTO[]> {
   const db = getDb();
   const clauses: string[] = [];
   const args: unknown[] = [];
@@ -407,13 +398,12 @@ export function listConversions(filters: {
   const limit = Math.min(Math.max(filters.limit ?? 100, 1), 500);
   args.push(limit);
 
-  const rows = db
-    .prepare(
-      `SELECT * FROM conversions ${where} ORDER BY created_at DESC LIMIT ?`
-    )
-    .all(...args) as Array<Record<string, unknown>>;
+  const rows = await db
+    .prepare(`SELECT * FROM conversions ${where} ORDER BY created_at DESC LIMIT ?`)
+    .bind(...args)
+    .all<Record<string, unknown>>();
 
-  return rows.map((r) => ({
+  return rows.results.map((r) => ({
     id: String(r.id),
     platform: r.platform as PlatformId,
     source: r.source as DataOrigin,
@@ -433,13 +423,14 @@ export function listConversions(filters: {
   }));
 }
 
-export function listSyncHistory(limit = 30): SyncStateDTO[] {
+export async function listSyncHistory(limit = 30): Promise<SyncStateDTO[]> {
   const db = getDb();
-  const rows = db
+  const rows = await db
     .prepare('SELECT * FROM sync_state ORDER BY id DESC LIMIT ?')
-    .all(Math.min(Math.max(limit, 1), 100)) as Array<Record<string, unknown>>;
+    .bind(Math.min(Math.max(limit, 1), 100))
+    .all<Record<string, unknown>>();
 
-  return rows.map((r) => ({
+  return rows.results.map((r) => ({
     id: Number(r.id),
     providerId: r.provider_id as PlatformId,
     source: r.source as DataOrigin,
@@ -457,7 +448,6 @@ export function listSyncHistory(limit = 30): SyncStateDTO[] {
 
 function escapeCsvCell(val: unknown): string {
   const raw = val === null || val === undefined ? '' : String(val);
-  // Prevent CSV spreadsheet formula injection
   const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
   if (/[",\n\r]/.test(safe)) {
     return `"${safe.replace(/"/g, '""')}"`;
@@ -508,4 +498,24 @@ export function exportOrdersAsCsv(orders: OrderRecordDTO[]): string {
     );
   }
   return lines.join('\n');
+}
+
+export async function getSyncCursor(providerId: string): Promise<string | null> {
+  const row = await getDb()
+    .prepare('SELECT cursor_end_iso FROM provider_sync_cursor WHERE provider_id = ?')
+    .bind(providerId)
+    .first<{cursor_end_iso: string}>();
+  return row?.cursor_end_iso ?? null;
+}
+
+export async function setSyncCursor(providerId: string, cursorEndIso: string): Promise<void> {
+  const now = new Date().toISOString();
+  await getDb()
+    .prepare(
+      `INSERT INTO provider_sync_cursor (provider_id, cursor_end_iso, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(provider_id) DO UPDATE SET cursor_end_iso = excluded.cursor_end_iso, updated_at = excluded.updated_at`
+    )
+    .bind(providerId, cursorEndIso, now)
+    .run();
 }

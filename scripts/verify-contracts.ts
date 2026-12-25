@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import {execSync} from 'node:child_process';
+import {getPlatformProxy} from 'wrangler';
+import type {Env} from '../server/env.ts';
+import {bindWorkerContext} from '../server/db/context.ts';
+import {ensureSchemaAndSeed} from '../server/db/database.ts';
 import {buildJdSignature} from '../server/providers/jdProvider.ts';
-import {detectProviderForUrl} from '../server/providers/registry.ts';
+import {ProviderRegistry} from '../server/providers/registry.ts';
 import {
   detectForbiddenAttributionKeys,
   extractCandidateUrls,
@@ -12,11 +17,31 @@ import {
   getLedgerSummary,
   upsertSyncedOrders,
 } from '../server/ledger/ledgerService.ts';
-import {getDb} from '../server/db/database.ts';
+import {getDb} from '../server/db/context.ts';
 import {SandboxContractProvider} from '../server/providers/sandboxProvider.ts';
 
+async function bootstrapLocalD1(): Promise<Env> {
+  execSync('pnpm wrangler d1 migrations apply cashyback-db --local', {
+    stdio: 'inherit',
+    cwd: process.cwd(),
+  });
+  const proxy = await getPlatformProxy<Env>({
+    configPath: './wrangler.jsonc',
+  });
+  return {
+    ...proxy.env,
+    ENVIRONMENT: 'development',
+    SANDBOX_ENABLED: 'true',
+  };
+}
+
 async function run() {
-  // 1. Input extraction & Chinese punctuation trimming
+  const env = await bootstrapLocalD1();
+  bindWorkerContext(env);
+  await ensureSchemaAndSeed();
+
+  const registry = new ProviderRegistry(env);
+
   const extracted = extractCandidateUrls(
     '【好价】机械键盘 https://demo-mall.example/item/10086，快看看！还有 https://item.jd.com/100012043978.html）'
   );
@@ -24,14 +49,12 @@ async function run() {
   assert.equal(extracted[0], 'https://demo-mall.example/item/10086');
   assert.equal(extracted[1], 'https://item.jd.com/100012043978.html');
 
-  // 2. Multi-platform routing isolation
-  assert.equal(detectProviderForUrl('https://item.jd.com/100012043978.html')?.id, 'jd');
-  assert.equal(detectProviderForUrl('https://demo-mall.example/item/10086')?.id, 'sandbox');
-  assert.equal(detectProviderForUrl('https://item.taobao.com/item.htm?id=123')?.id, 'taobao');
-  assert.equal(detectProviderForUrl('https://mobile.yangkeduo.com/goods.html?goods_id=1')?.id, 'pdd');
-  assert.equal(detectProviderForUrl('https://example.org/unknown'), null);
+  assert.equal(registry.detectForUrl('https://item.jd.com/100012043978.html')?.id, 'jd');
+  assert.equal(registry.detectForUrl('https://demo-mall.example/item/10086')?.id, 'sandbox');
+  assert.equal(registry.detectForUrl('https://item.taobao.com/item.htm?id=123')?.id, 'taobao');
+  assert.equal(registry.detectForUrl('https://mobile.yangkeduo.com/goods.html?goods_id=1')?.id, 'pdd');
+  assert.equal(registry.detectForUrl('https://example.org/unknown'), null);
 
-  // 3. JD Union MD5 signature determinism
   const sig = buildJdSignature(
     {
       method: 'jd.union.open.promotion.common.get',
@@ -40,13 +63,13 @@ async function run() {
       format: 'json',
       v: '1.0',
       sign_method: 'md5',
-      '360buy_param_json': '{"promotionCodeReq":{"materialId":"https://item.jd.com/100012043978.html","siteId":"123"}}',
+      '360buy_param_json':
+        '{"promotionCodeReq":{"materialId":"https://item.jd.com/100012043978.html","siteId":"123"}}',
     },
     'TEST_SECRET'
   );
   assert.match(sig, /^[A-F0-9]{32}$/);
 
-  // 4. Attribution override protection
   const forbidden = detectForbiddenAttributionKeys({
     text: 'https://demo-mall.example/item/10086',
     positionId: '999999',
@@ -54,7 +77,6 @@ async function run() {
   });
   assert.deepEqual(forbidden.sort(), ['positionId', 'subId']);
 
-  // 5. SSRF private/loopback/metadata protection
   assert.equal(isForbiddenHostname('localhost'), true);
   assert.equal(isForbiddenHostname('127.0.0.1'), true);
   assert.equal(isForbiddenHostname('169.254.169.254'), true);
@@ -70,9 +92,6 @@ async function run() {
   assert.equal(isPrivateOrReservedIp('::1'), true);
   assert.equal(isPrivateOrReservedIp('8.8.8.8'), false);
 
-  // 6. Sandbox provider & idempotent ledger math (without polluting real provider_api data)
-  const db = getDb();
-  // Clean only sandbox test rows inside verification transaction check
   const sandbox = new SandboxContractProvider();
   const convRes = await sandbox.convert('https://demo-mall.example/item/10086');
   assert.equal(convRes.ok, true);
@@ -87,7 +106,6 @@ async function run() {
     assert.equal(noPromoRes.code, 'NOT_PROMOTABLE');
   }
 
-  // Test idempotency: upserting same order twice yields 0 duplicate count and exact sum
   const testOrder = {
     providerOrderId: 'VERIFY-IDEM-01',
     providerOrderLineId: 'VERIFY-IDEM-01-L1',
@@ -106,12 +124,11 @@ async function run() {
     rawSummary: {test: true},
   };
 
-  const first = upsertSyncedOrders('sandbox', [testOrder]);
-  const second = upsertSyncedOrders('sandbox', [testOrder]);
+  const first = await upsertSyncedOrders('sandbox', [testOrder]);
+  const second = await upsertSyncedOrders('sandbox', [testOrder]);
   assert.equal(second.upsertedCount, 0);
   assert.equal(second.adjustedCount, 0);
 
-  // Verify CSV formula escaping
   const csv = exportOrdersAsCsv([
     {
       id: 1,
@@ -136,14 +153,13 @@ async function run() {
   ]);
   assert.ok(csv.includes("'=SUM(A1:A2)"));
 
-  // Real ledger remains untouched (0 orders)
-  const realSummary = getLedgerSummary({origin: 'provider_api'});
+  const realSummary = await getLedgerSummary({origin: 'provider_api'});
   assert.equal(realSummary[0].orderCount, 0);
 
-  // Clean up synthetic test order row
-  db.prepare('DELETE FROM orders WHERE provider_order_line_id = ?').run(
-    testOrder.providerOrderLineId
-  );
+  await getDb()
+    .prepare('DELETE FROM orders WHERE provider_order_line_id = ?')
+    .bind(testOrder.providerOrderLineId)
+    .run();
 
   void first;
   console.log('ALL CONTRACT & SECURITY VERIFICATIONS PASSED.');

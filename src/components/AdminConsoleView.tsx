@@ -5,7 +5,6 @@ import {
   Download,
   FileSpreadsheet,
   History,
-  KeyRound,
   Lock,
   LogOut,
   RefreshCw,
@@ -59,8 +58,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
 }) => {
   const [authStatus, setAuthStatus] = useState<AdminAuthStatusDTO | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
+  const [devSecret, setDevSecret] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [submittingAuth, setSubmittingAuth] = useState(false);
 
@@ -93,7 +91,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
       const resp = await fetch('/api/v1/admin/auth/status', {
         headers: authHeaders(),
       });
-      const data = await resp.json();
+      const data = (await resp.json()) as AdminAuthStatusDTO & {ok?: boolean};
       if (data?.ok) {
         setAuthStatus(data);
       }
@@ -108,7 +106,10 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
     void checkAuthStatus();
   }, [checkAuthStatus]);
 
-  const isAuthenticated = Boolean(authStatus?.authenticated || token);
+  const isAuthenticated = Boolean(
+    authStatus?.authenticated ||
+      (authStatus?.authMode === 'local_dev' && token)
+  );
 
   const loadDashboardData = useCallback(async () => {
     if (!isAuthenticated) return;
@@ -136,21 +137,21 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
         return;
       }
 
-      const [sumJson, ordJson, convJson, provJson, syncJson, secJson] = await Promise.all([
+      const [sumJson, ordJson, convJson, provJson, syncJson, secJson] = (await Promise.all([
         sumRes.json(),
         ordRes.json(),
         convRes.json(),
         provRes.json(),
         syncRes.json(),
         secRes.json(),
-      ]);
+      ])) as Array<{ok?: boolean} & Record<string, unknown>>;
 
-      if (sumJson.ok) setTotals(sumJson.totals);
-      if (ordJson.ok) setOrders(ordJson.orders);
-      if (convJson.ok) setConversions(convJson.conversions);
-      if (provJson.ok) setProviders(provJson.providers);
-      if (syncJson.ok) setSyncHistory(syncJson.history);
-      if (secJson.ok) setSecurityEvents(secJson.events);
+      if (sumJson.ok) setTotals(sumJson.totals as LedgerTotalsByCurrency[]);
+      if (ordJson.ok) setOrders(ordJson.orders as OrderRecordDTO[]);
+      if (convJson.ok) setConversions(convJson.conversions as ConversionRecordDTO[]);
+      if (provJson.ok) setProviders(provJson.providers as AdminProviderStatusDTO[]);
+      if (syncJson.ok) setSyncHistory(syncJson.history as SyncStateDTO[]);
+      if (secJson.ok) setSecurityEvents(secJson.events as SecurityEventDTO[]);
     } catch {
       setActionNotice({type: 'error', text: '加载后台数据失败，请检查网络连接。'});
     } finally {
@@ -162,44 +163,29 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
     void loadDashboardData();
   }, [loadDashboardData]);
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
+  const handleDevAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-
-    if (authStatus?.needsSetup) {
-      if (password.length < 8) {
-        setAuthError('管理员密码至少需要 8 个字符。');
-        return;
-      }
-      if (password !== confirmPassword) {
-        setAuthError('两次输入的密码不一致。');
-        return;
-      }
+    if (devSecret.length < 16) {
+      setAuthError('本地开发密钥长度至少 16 个字符（与 .dev.vars 中 LOCAL_DEV_ADMIN_SECRET 一致）。');
+      return;
     }
-
     setSubmittingAuth(true);
     try {
-      const url = authStatus?.needsSetup
-        ? '/api/v1/admin/auth/setup'
-        : '/api/v1/admin/auth/login';
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({password}),
+      onTokenChange(devSecret);
+      const resp = await fetch('/api/v1/admin/auth/status', {
+        headers: {Authorization: `Bearer ${devSecret}`},
       });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
-        setAuthError(data.message || '认证失败，请重试。');
+      const data = (await resp.json()) as AdminAuthStatusDTO & {ok?: boolean};
+      if (!data?.ok || !data.authenticated) {
+        setAuthError('本地开发密钥未通过服务端校验。');
+        onTokenChange(null);
         return;
       }
-      setPassword('');
-      setConfirmPassword('');
-      onTokenChange(data.token);
-      setAuthStatus((prev) =>
-        prev ? {...prev, authenticated: true, needsSetup: false} : prev
-      );
+      setDevSecret('');
+      setAuthStatus(data);
     } catch {
-      setAuthError('网络异常，未能完成登录。');
+      setAuthError('网络异常，未能完成认证。');
     } finally {
       setSubmittingAuth(false);
     }
@@ -220,7 +206,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
         headers: {'Content-Type': 'application/json', ...authHeaders()},
         body: JSON.stringify({providerId, windowHours: 72}),
       });
-      const data = await resp.json();
+      const data = (await resp.json()) as {ok?: boolean; message?: string};
       setActionNotice({
         type: data.ok ? 'ok' : 'error',
         text: data.message || (data.ok ? '同步已完成' : '同步受阻或失败'),
@@ -244,7 +230,11 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
         method: 'POST',
         headers: authHeaders(),
       });
-      const data = await resp.json();
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        message?: string;
+        probe?: {ok?: boolean; message?: string};
+      };
       setActionNotice({
         type: data?.probe?.ok ? 'ok' : 'error',
         text: data?.probe?.message || data?.message || '探测已完成',
@@ -298,9 +288,9 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
         const resp = await fetch(`/api/v1/admin/orders/${orderId}/adjustments`, {
           headers: authHeaders(),
         });
-        const data = await resp.json();
-        if (data.ok) {
-          setAdjustmentsMap((prev) => ({...prev, [orderId]: data.adjustments}));
+        const data = (await resp.json()) as {ok?: boolean; adjustments?: AdjustmentRow[]};
+        if (data.ok && data.adjustments) {
+          setAdjustmentsMap((prev) => ({...prev, [orderId]: data.adjustments!}));
         }
       } catch {
         // Ignore
@@ -324,75 +314,58 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 space-y-6">
           <div className="space-y-2">
             <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-teal-700 dark:text-teal-400">
-              {authStatus?.needsSetup ? <KeyRound className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
+              <Lock className="w-5 h-5" />
             </div>
             <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-50">
-              {authStatus?.needsSetup ? '初始化站点管理员密码' : '私有后台登录'}
+              私有后台（Cloudflare Access）
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              {authStatus?.needsSetup
-                ? '检测到服务端尚未设置 ADMIN_PASSWORD 环境变量。请设置首次管理员密码（服务端加盐 scrypt 哈希保存并立即锁定初始化入口）；后续配置环境变量将始终优先生效。'
-                : '所有转链日志、订单与佣金账本均受服务端鉴权保护，匿名访客无法直访。'}
+              {authStatus?.authMode === 'local_dev'
+                ? '本地开发模式：在下方输入 .dev.vars 中的 LOCAL_DEV_ADMIN_SECRET。该方式不会在生产环境启用。'
+                : '生产环境由 Cloudflare Access 保护 /admin 与 /api/v1/admin/*。请先完成 Access 登录后刷新此页；Worker 会验证 Cf-Access-Jwt-Assertion，不信任客户端伪造身份。'}
             </p>
           </div>
 
-          <form onSubmit={handleAuthSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="admin-password"
-                className="block text-sm font-medium text-slate-700 dark:text-slate-300"
-              >
-                {authStatus?.needsSetup ? '设置管理员密码（至少 8 位）' : '管理员密码'}
-              </label>
-              <input
-                id="admin-password"
-                type="password"
-                autoComplete={authStatus?.needsSetup ? 'new-password' : 'current-password'}
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 text-sm text-slate-900 dark:text-slate-100"
-              />
-            </div>
-
-            {authStatus?.needsSetup && (
+          {authStatus?.authMode === 'local_dev' ? (
+            <form onSubmit={handleDevAuthSubmit} className="space-y-4">
               <div className="space-y-1.5">
                 <label
-                  htmlFor="admin-password-confirm"
+                  htmlFor="dev-admin-secret"
                   className="block text-sm font-medium text-slate-700 dark:text-slate-300"
                 >
-                  确认管理员密码
+                  本地开发管理密钥
                 </label>
                 <input
-                  id="admin-password-confirm"
+                  id="dev-admin-secret"
                   type="password"
-                  autoComplete="new-password"
+                  autoComplete="off"
                   required
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  value={devSecret}
+                  onChange={(e) => setDevSecret(e.target.value)}
                   className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 text-sm text-slate-900 dark:text-slate-100"
                 />
               </div>
-            )}
 
-            {authError && (
-              <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
-                {authError}
-              </p>
-            )}
+              {authError && (
+                <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
+                  {authError}
+                </p>
+              )}
 
-            <button
-              type="submit"
-              disabled={submittingAuth}
-              className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white text-sm font-medium transition-colors cursor-pointer disabled:opacity-60"
-            >
-              {submittingAuth
-                ? '正在验证…'
-                : authStatus?.needsSetup
-                  ? '保存并进入私有后台'
-                  : '登录后台'}
-            </button>
-          </form>
+              <button
+                type="submit"
+                disabled={submittingAuth}
+                className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white text-sm font-medium transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {submittingAuth ? '正在验证…' : '进入本地后台'}
+              </button>
+            </form>
+          ) : (
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              若已登录 Access 仍无法进入，请检查 Worker 绑定 CF_ACCESS_TEAM_DOMAIN 与 CF_ACCESS_AUD 是否与
+              Access 应用一致。
+            </p>
+          )}
         </div>
       </div>
     );

@@ -49,7 +49,7 @@ export default function App() {
             onClick={() => navigate('/')}
             className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            CashBack
+            CashyBack
           </button>
 
           {/* Zone 2: Clean single-line text navigation links */}
@@ -132,15 +132,15 @@ export default function App() {
       <footer className="border-t border-slate-200/80 dark:border-slate-800/80 py-6 mt-auto">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
           <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-3 gap-y-1">
-            <span>CashBack 个人 CPS 转链工具</span>
+            <span>CashyBack 个人 CPS 返佣聚合</span>
             <span aria-hidden="true">·</span>
             <a
-              href="https://github.com/Skyline-Gazer/CashBack-Bot"
+              href="https://github.com/Skyline-Gazer/CashyBack"
               target="_blank"
               rel="noopener noreferrer"
               className="hover:text-slate-900 dark:hover:text-slate-100 underline-offset-4 hover:underline"
             >
-              Skyline-Gazer/CashBack-Bot
+              Skyline-Gazer/CashyBack
             </a>
           </div>
           <div className="flex items-center gap-3">

@@ -1,45 +1,52 @@
-import crypto from 'crypto';
-import dns from 'dns/promises';
-import net from 'net';
+import {createHash} from 'node:crypto';
 import {FORBIDDEN_ATTRIBUTION_KEYS} from '../../src/shared/contracts.ts';
-import {getDb} from '../db/database.ts';
+import {getDb, getEnv} from '../db/context.ts';
 
-const IP_HASH_SALT = crypto.randomBytes(16).toString('hex');
+let ipHashSalt: string | null = null;
+
+function getIpHashSalt(): string {
+  if (ipHashSalt) return ipHashSalt;
+  try {
+    const env = getEnv();
+    ipHashSalt = env.IP_HASH_SALT?.trim() || 'cashyback-ip-v1';
+  } catch {
+    ipHashSalt = 'cashyback-ip-v1';
+  }
+  return ipHashSalt;
+}
 
 export function hashClientIp(ip: string): string {
-  return crypto
-    .createHash('sha256')
-    .update(`${IP_HASH_SALT}:${ip || 'unknown'}`)
+  return createHash('sha256')
+    .update(`${getIpHashSalt()}:${ip || 'unknown'}`)
     .digest('hex')
     .slice(0, 16);
 }
 
-export function recordSecurityEvent(
+export async function recordSecurityEvent(
   eventType: string,
   detail: string,
   ip: string
-): void {
+): Promise<void> {
   try {
     const db = getDb();
-    db.prepare(
-      `INSERT INTO security_events (event_type, detail, ip_hash, created_at)
-       VALUES (?, ?, ?, ?)`
-    ).run(eventType, detail.slice(0, 300), hashClientIp(ip), new Date().toISOString());
+    await db
+      .prepare(
+        `INSERT INTO security_events (event_type, detail, ip_hash, created_at)
+         VALUES (?, ?, ?, ?)`
+      )
+      .bind(eventType, detail.slice(0, 300), hashClientIp(ip), new Date().toISOString())
+      .run();
   } catch {
-    // Non-fatal logging failure
+    // Non-fatal
   }
 }
 
-export function detectForbiddenAttributionKeys(
-  body: unknown
-): string[] {
+export function detectForbiddenAttributionKeys(body: unknown): string[] {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return [];
   }
   const found: string[] = [];
-  const forbiddenSet = new Set<string>(
-    FORBIDDEN_ATTRIBUTION_KEYS.map((k) => k.toLowerCase())
-  );
+  const forbiddenSet = new Set<string>(FORBIDDEN_ATTRIBUTION_KEYS.map((k) => k.toLowerCase()));
   for (const key of Object.keys(body as Record<string, unknown>)) {
     if (forbiddenSet.has(key.toLowerCase())) {
       found.push(key);
@@ -48,17 +55,14 @@ export function detectForbiddenAttributionKeys(
   return found;
 }
 
-/**
- * Extracts HTTP(S) candidate URLs from arbitrary share copy (including Chinese share texts).
- */
 export function extractCandidateUrls(text: string): string[] {
-  const regex = /https?:\/\/[^\s<>"'`\u3000\uFF0C\u3002\uFF01\uFF1F\u3001\uFF1B\uFF1A\u3010\u3011\uFF08\uFF09\u300A\u300B\u201C\u201D\u2018\u2019]+/gi;
+  const regex =
+    /https?:\/\/[^\s<>"'`\u3000\uFF0C\u3002\uFF01\uFF1F\u3001\uFF1B\uFF1A\u3010\u3011\uFF08\uFF09\u300A\u300B\u201C\u201D\u2018\u2019]+/gi;
   const matches = text.match(regex) ?? [];
   const seen = new Set<string>();
   const results: string[] = [];
 
   for (const raw of matches) {
-    // Strip trailing ASCII punctuation that often wraps pasted URLs
     const cleaned = raw.replace(/[),.;!?]+$/g, '');
     try {
       const parsed = new URL(cleaned);
@@ -77,9 +81,6 @@ export function extractCandidateUrls(text: string): string[] {
   return results;
 }
 
-/**
- * Masks potentially sensitive tokens/phones in stored material summaries.
- */
 export function sanitizeMaterialSummary(text: string): string {
   return text
     .replace(/\s+/g, ' ')
@@ -89,53 +90,50 @@ export function sanitizeMaterialSummary(text: string): string {
     .slice(0, 140);
 }
 
-/**
- * Checks if an IPv4 or IPv6 address belongs to loopback, private, link-local,
- * metadata, or non-routable space.
- */
+function parseIPv4(ip: string): [number, number, number, number] | null {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return parts as [number, number, number, number];
+}
+
 export function isPrivateOrReservedIp(ip: string): boolean {
   const cleaned = ip.toLowerCase().trim();
 
   if (cleaned.startsWith('::ffff:')) {
     const mappedV4 = cleaned.slice(7);
-    if (net.isIPv4(mappedV4)) {
-      return isPrivateOrReservedIp(mappedV4);
-    }
+    const v4 = parseIPv4(mappedV4);
+    if (v4) return isPrivateOrReservedIp(mappedV4);
   }
 
-  if (net.isIPv4(cleaned)) {
-    const parts = cleaned.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-      return true;
-    }
-    const [a, b] = parts;
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 10) return true; // 10.0.0.0/8
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
-    if (a >= 224) return true; // multicast / reserved
+  const v4 = parseIPv4(cleaned);
+  if (v4) {
+    const [a, b] = v4;
+    if (a === 0) return true;
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
     return false;
   }
 
-  if (net.isIPv6(cleaned)) {
-    if (cleaned === '::1' || cleaned === '::') return true;
-    if (cleaned.startsWith('fc') || cleaned.startsWith('fd')) return true; // unique local fc00::/7
-    if (
-      cleaned.startsWith('fe8') ||
-      cleaned.startsWith('fe9') ||
-      cleaned.startsWith('fea') ||
-      cleaned.startsWith('feb')
-    ) {
-      return true; // link-local fe80::/10
-    }
-    if (cleaned.startsWith('ff')) return true; // multicast
-    return false;
-  }
-
+  if (cleaned === '::1' || cleaned === '::') return true;
+  if (cleaned.startsWith('fc') || cleaned.startsWith('fd')) return true;
+  if (/^fe[89ab]/.test(cleaned)) return true;
+  if (cleaned.startsWith('ff')) return true;
+  if (cleaned.includes(':')) return false;
   return true;
+}
+
+function looksLikeIpLiteral(host: string): boolean {
+  const stripped = host.replace(/^\[|\]$/g, '');
+  if (parseIPv4(stripped)) return true;
+  if (stripped.includes(':')) return true;
+  return false;
 }
 
 export function isForbiddenHostname(hostname: string): boolean {
@@ -149,12 +147,7 @@ export function isForbiddenHostname(hostname: string): boolean {
   ) {
     return true;
   }
-  // Reject raw IP literals (v4 or bracketed v6)
-  const stripped = host.replace(/^\[|\]$/g, '');
-  if (net.isIP(stripped) !== 0) {
-    return true;
-  }
-  return false;
+  return looksLikeIpLiteral(host);
 }
 
 export function isDomainInAllowlist(hostname: string, allowlist: string[]): boolean {
@@ -171,12 +164,27 @@ export interface SafeRedirectResult {
   resolved: boolean;
 }
 
-/**
- * Controlled short-link resolver:
- * - Only allows HTTP(S) URLs on explicit domain allowlist
- * - Blocks IP literals, localhost, private/metadata DNS targets on EVERY hop
- * - Detects redirect cycles and caps at 3 hops with 3s timeout per hop
- */
+async function dnsLookupAddresses(hostname: string): Promise<string[]> {
+  const types = ['A', 'AAAA'] as const;
+  const addresses: string[] = [];
+  for (const type of types) {
+    try {
+      const res = await fetch(
+        `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(hostname)}&type=${type}`,
+        {headers: {Accept: 'application/dns-json'}}
+      );
+      if (!res.ok) continue;
+      const data = (await res.json()) as {Answer?: Array<{data: string}>};
+      for (const ans of data.Answer || []) {
+        if (ans.data) addresses.push(ans.data.replace(/\.$/, ''));
+      }
+    } catch {
+      // ignore per-record failure
+    }
+  }
+  return addresses;
+}
+
 export async function resolveAllowlistedShortUrl(
   inputUrl: string,
   allowedDomains: string[],
@@ -210,9 +218,8 @@ export async function resolveAllowlistedShortUrl(
     }
     visited.add(parsed.toString());
 
-    // DNS resolution check against private / loopback / metadata ranges
-    const records = await dns.lookup(parsed.hostname, {all: true});
-    if (!records.length || records.some((r) => isPrivateOrReservedIp(r.address))) {
+    const records = await dnsLookupAddresses(parsed.hostname);
+    if (!records.length || records.some((r) => isPrivateOrReservedIp(r))) {
       throw new Error('SSRF_BLOCKED:PRIVATE_IP');
     }
 
@@ -225,11 +232,10 @@ export async function resolveAllowlistedShortUrl(
         redirect: 'manual',
         signal: controller.signal,
         headers: {
-          'User-Agent': 'CashBack-Bot/1.0 (+https://github.com/Skyline-Gazer/CashBack-Bot)',
+          'User-Agent': 'CashyBack/1.0 (+https://github.com/Skyline-Gazer/CashyBack)',
         },
       });
     } catch {
-      // Upstream timeout or unreachable: return current URL without crashing
       return {finalUrl: parsed.toString(), hops: hop, resolved: hop > 0};
     } finally {
       clearTimeout(timer);
@@ -263,16 +269,17 @@ export async function resolveAllowlistedShortUrl(
   return {finalUrl: current, hops: maxHops, resolved: true};
 }
 
-// Per-IP sliding-window rate limiter + daily global quota
 const ipWindows = new Map<string, number[]>();
+const CONVERT_RATE_LIMIT_PER_MIN = 30;
+const CONVERT_DAILY_QUOTA = 2000;
 
-export function checkConvertRateAndQuota(ip: string): {
+export async function checkConvertRateAndQuota(ip: string): Promise<{
   allowed: boolean;
   reason?: string;
   remainingDaily: number;
-} {
-  const maxPerMin = Number(process.env.CONVERT_RATE_LIMIT_PER_MIN || 30);
-  const dailyQuota = Number(process.env.CONVERT_DAILY_QUOTA || 2000);
+}> {
+  const maxPerMin = CONVERT_RATE_LIMIT_PER_MIN;
+  const dailyQuota = CONVERT_DAILY_QUOTA;
   const now = Date.now();
   const key = hashClientIp(ip);
 
@@ -288,9 +295,10 @@ export function checkConvertRateAndQuota(ip: string): {
 
   const db = getDb();
   const dayKey = new Date().toISOString().slice(0, 10);
-  const row = db
+  const row = await db
     .prepare('SELECT request_count FROM daily_quota WHERE day_key = ?')
-    .get(dayKey) as {request_count: number} | undefined;
+    .bind(dayKey)
+    .first<{request_count: number}>();
   const currentCount = row?.request_count ?? 0;
 
   if (currentCount >= dailyQuota) {
@@ -304,10 +312,13 @@ export function checkConvertRateAndQuota(ip: string): {
   timestamps.push(now);
   ipWindows.set(key, timestamps);
 
-  db.prepare(
-    `INSERT INTO daily_quota (day_key, request_count) VALUES (?, 1)
-     ON CONFLICT(day_key) DO UPDATE SET request_count = request_count + 1`
-  ).run(dayKey);
+  await db
+    .prepare(
+      `INSERT INTO daily_quota (day_key, request_count) VALUES (?, 1)
+       ON CONFLICT(day_key) DO UPDATE SET request_count = request_count + 1`
+    )
+    .bind(dayKey)
+    .run();
 
   return {
     allowed: true,

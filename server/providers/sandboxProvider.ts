@@ -1,10 +1,10 @@
-import crypto from 'crypto';
+import {createHash} from 'node:crypto';
 import type {
   ProviderCapabilities,
   ProviderVerificationState,
 } from '../../src/shared/contracts.ts';
 import {isDomainInAllowlist} from '../security/guards.ts';
-import {getDb} from '../db/database.ts';
+import {getDb} from '../db/context.ts';
 import type {
   AffiliateProvider,
   NormalizedSyncedOrder,
@@ -39,7 +39,7 @@ function extractSandboxItemId(url: URL): string {
   if (pathMatch) return pathMatch[1];
   const qId = url.searchParams.get('id') || url.searchParams.get('sku');
   if (qId) return qId;
-  return crypto.createHash('sha1').update(url.pathname).digest('hex').slice(0, 8);
+  return createHash('sha1').update(url.pathname).digest('hex').slice(0, 8);
 }
 
 /**
@@ -87,7 +87,7 @@ export class SandboxContractProvider implements AffiliateProvider {
     return isDomainInAllowlist(url.hostname, this.supportedDomains);
   }
 
-  async convert(materialUrl: string): Promise<ProviderConvertResult> {
+  async convert(materialUrl: string, _rawText?: string): Promise<ProviderConvertResult> {
     const parsed = new URL(materialUrl);
     const itemId = extractSandboxItemId(parsed);
 
@@ -106,8 +106,7 @@ export class SandboxContractProvider implements AffiliateProvider {
     const rateBps = catalogItem?.rateBps ?? 400;
     const estMinor = Math.round((priceMinor * rateBps) / 10000);
 
-    const sig = crypto
-      .createHash('sha256')
+    const sig = createHash('sha256')
       .update(`sandbox:${itemId}:OWNER_FIXED_POS_01`)
       .digest('hex')
       .slice(0, 12);
@@ -140,11 +139,11 @@ export class SandboxContractProvider implements AffiliateProvider {
     // Wave 2: Idempotent re-sync + pending->settled + partial refund adjustment + 1 invalidated order
     // Wave 3+: Idempotent steady-state re-sync (0 duplicate commission increase)
     const db = getDb();
-    const countRow = db
+    const countRow = await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM sync_state WHERE provider_id = 'sandbox' AND status = 'success'`
       )
-      .get() as {cnt: number};
+      .first<{cnt: number}>();
     const wave = (countRow?.cnt ?? 0) + 1;
 
     const baseTime = new Date('2026-11-24T10:15:00.000Z').toISOString();

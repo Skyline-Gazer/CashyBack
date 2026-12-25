@@ -53,7 +53,7 @@ class PlannedAffiliateProvider implements AffiliateProvider {
     return isDomainInAllowlist(url.hostname, this.supportedDomains);
   }
 
-  async convert(): Promise<ProviderConvertResult> {
+  async convert(_materialUrl: string, _rawText?: string): Promise<ProviderConvertResult> {
     return {
       ok: false,
       code: 'PROVIDER_NOT_CONFIGURED',
@@ -62,7 +62,7 @@ class PlannedAffiliateProvider implements AffiliateProvider {
     };
   }
 
-  async syncOrders(): Promise<ProviderOrderSyncResult> {
+  async syncOrders(_windowStart: string, _windowEnd: string): Promise<ProviderOrderSyncResult> {
     return {
       status: 'blocked',
       source: 'provider_api',

@@ -1,9 +1,15 @@
-import crypto from 'crypto';
+import {createHash} from 'node:crypto';
 import type {
   OrderNormalizedStatus,
   ProviderCapabilities,
   ProviderVerificationState,
 } from '../../src/shared/contracts.ts';
+import {
+  isJdConfigured,
+  parseJdConfig,
+  type JdConfig,
+} from '../config/jdConfig.ts';
+import type {Env} from '../env.ts';
 import {isDomainInAllowlist, resolveAllowlistedShortUrl} from '../security/guards.ts';
 import type {
   AffiliateProvider,
@@ -15,6 +21,8 @@ import type {
 } from './types.ts';
 
 const JD_GATEWAY = 'https://api.jd.com/routerjson';
+const PAGE_SIZE = 50;
+const MAX_PAGES_PER_WINDOW = 20;
 
 const JD_DOMAINS = [
   'item.jd.com',
@@ -43,10 +51,7 @@ function formatShanghaiTimestamp(date: Date): string {
   return formatter.format(date).replace('T', ' ');
 }
 
-/**
- * Official JD Union Open Platform MD5 signature builder.
- * Sorts system parameters lexicographically, concatenates secret + k1v1... + secret, and MD5 uppercases.
- */
+/** JD Open Platform MD5 sign — compatible with Workers nodejs_compat */
 export function buildJdSignature(
   params: Record<string, string>,
   appSecret: string
@@ -60,16 +65,11 @@ export function buildJdSignature(
     canonical += `${key}${params[key]}`;
   }
   canonical += appSecret;
-  return crypto.createHash('md5').update(canonical, 'utf8').digest('hex').toUpperCase();
+  return createHash('md5').update(canonical, 'utf8').digest('hex').toUpperCase();
 }
 
-function getJdEnvCredentials() {
-  const appKey = process.env.JD_APP_KEY?.trim() || '';
-  const appSecret = process.env.JD_APP_SECRET?.trim() || '';
-  const siteId = process.env.JD_SITE_ID?.trim() || '';
-  const positionId = process.env.JD_POSITION_ID?.trim() || '';
-  const unionId = process.env.JD_UNION_ID?.trim() || '';
-  return {appKey, appSecret, siteId, positionId, unionId};
+function getJdConfig(env: Env): JdConfig | null {
+  return parseJdConfig(env.JD_CONFIG);
 }
 
 function extractJdSku(urlStr: string): string | null {
@@ -78,9 +78,6 @@ function extractJdSku(urlStr: string): string | null {
 }
 
 function mapJdValidCode(validCode: number): OrderNormalizedStatus {
-  // Official JD Union validCode mapping:
-  // 15: 待付款, 16: 已付款, 17: 已完成(可结算), 18/24: 已结算
-  // 2/3/4/5/6/7/8/9/10/11/12/13/14: 拆单/取消/无效
   if (validCode === 17 || validCode === 18 || validCode === 24) return 'settled';
   if (validCode === 16) return 'estimated';
   if (validCode === 15) return 'pending';
@@ -93,6 +90,37 @@ function toMinorCents(value: unknown): number {
   return Math.round(num * 100);
 }
 
+function mapRawOrderRow(row: Record<string, unknown>): NormalizedSyncedOrder {
+  const validCode = Number(row.validCode ?? 0);
+  const normalizedStatus = mapJdValidCode(validCode);
+  const lineId = String(row.id || `${row.orderId}_${row.skuId}`);
+  const estMinor = toMinorCents(row.estimateFee);
+  const actualMinor = toMinorCents(row.actualFee);
+
+  return {
+    providerOrderId: String(row.orderId ?? lineId),
+    providerOrderLineId: lineId,
+    source: 'provider_api',
+    itemTitle: String(row.skuName || `京东商品 #${row.skuId ?? ''}`).slice(0, 140),
+    skuId: row.skuId ? String(row.skuId) : null,
+    rawStatus: `jd_validCode_${validCode}`,
+    normalizedStatus,
+    paidAmountMinor: toMinorCents(row.estimateCosPrice ?? row.price),
+    estimatedCommissionMinor: normalizedStatus === 'invalidated' ? 0 : estMinor,
+    settledCommissionMinor: normalizedStatus === 'settled' ? actualMinor || estMinor : 0,
+    currency: 'CNY',
+    scale: 100,
+    orderedAt: typeof row.orderTime === 'string' ? row.orderTime : new Date().toISOString(),
+    settledAt: typeof row.finishTime === 'string' && row.finishTime ? row.finishTime : null,
+    rawSummary: {
+      validCode,
+      commissionRate: row.commissionRate ?? null,
+      subSideRate: row.subSideRate ?? null,
+      plus: row.plus ?? null,
+    },
+  };
+}
+
 export class JdUnionProvider implements AffiliateProvider {
   readonly id = 'jd' as const;
   readonly name = '京东联盟';
@@ -101,7 +129,7 @@ export class JdUnionProvider implements AffiliateProvider {
   readonly dataOrigin = 'provider_api' as const;
   readonly supportedDomains = JD_DOMAINS;
   readonly note =
-    'P0 真实联盟适配器（jd.union.open.promotion.common.get / order.row.query）；未配置密钥时明确返回受阻状态，绝不伪造推广链接。';
+    'P0 真实联盟适配器（网关 https://api.jd.com/routerjson；jd.union.open.promotion.common.get / order.row.query）。';
 
   readonly capabilities: ProviderCapabilities = {
     detect: true,
@@ -112,9 +140,10 @@ export class JdUnionProvider implements AffiliateProvider {
     deepLink: true,
   };
 
+  constructor(private readonly env: Env) {}
+
   isConfigured(): boolean {
-    const creds = getJdEnvCredentials();
-    return Boolean(creds.appKey && creds.appSecret && creds.siteId);
+    return isJdConfigured(getJdConfig(this.env));
   }
 
   getVerificationState(): ProviderVerificationState {
@@ -122,14 +151,13 @@ export class JdUnionProvider implements AffiliateProvider {
   }
 
   getCredentialSummary(): ProviderCredentialSummary {
-    const creds = getJdEnvCredentials();
-    const maskedSite = creds.siteId ? `Site ***${creds.siteId.slice(-4)}` : '未配置 SiteID';
-    const maskedPos = creds.positionId ? ` / Pos ***${creds.positionId.slice(-4)}` : '';
+    const creds = getJdConfig(this.env);
+    const maskedSite = creds?.siteId ? `Site ***${creds.siteId.slice(-4)}` : '未配置 SiteID';
     return {
-      hasAppKey: Boolean(creds.appKey),
-      hasAppSecret: Boolean(creds.appSecret),
-      hasSiteOrPositionId: Boolean(creds.siteId),
-      attributionLabel: `${maskedSite}${maskedPos}`,
+      hasAppKey: Boolean(creds?.appKey),
+      hasAppSecret: Boolean(creds?.appSecret),
+      hasSiteOrPositionId: Boolean(creds?.siteId),
+      attributionLabel: maskedSite,
     };
   }
 
@@ -140,8 +168,15 @@ export class JdUnionProvider implements AffiliateProvider {
   private async callJdApi(
     method: string,
     paramJson: Record<string, unknown>
-  ): Promise<{ok: true; payload: Record<string, unknown>} | {ok: false; code: 'PROVIDER_PERMISSION_DENIED' | 'UPSTREAM_FAILURE'; message: string}> {
-    const creds = getJdEnvCredentials();
+  ): Promise<
+    | {ok: true; payload: Record<string, unknown>}
+    | {ok: false; code: 'PROVIDER_PERMISSION_DENIED' | 'UPSTREAM_FAILURE'; message: string}
+  > {
+    const creds = getJdConfig(this.env);
+    if (!creds) {
+      return {ok: false, code: 'UPSTREAM_FAILURE', message: 'JD_CONFIG 未配置'};
+    }
+
     const timestamp = formatShanghaiTimestamp(new Date());
     const sysParams: Record<string, string> = {
       method,
@@ -203,14 +238,16 @@ export class JdUnionProvider implements AffiliateProvider {
     }
   }
 
-  async convert(materialUrl: string): Promise<ProviderConvertResult> {
-    if (!this.isConfigured()) {
+  async convert(materialUrl: string, _rawText?: string): Promise<ProviderConvertResult> {
+    const creds = getJdConfig(this.env);
+    if (!isJdConfigured(creds)) {
       return {
         ok: false,
         code: 'PROVIDER_NOT_CONFIGURED',
-        message: '京东联盟真实 API 凭证尚未配置（缺少 JD_APP_KEY / JD_APP_SECRET / JD_SITE_ID）。',
+        message:
+          '京东联盟真实 API 凭证尚未配置（Worker Secret JD_CONFIG 需包含 appKey、appSecret、siteId）。',
         nextStep:
-          '请在服务端 Secrets / 环境变量中配置真实京东联盟凭证，或使用下方原链接直接购买（非推广链接），亦可用沙箱测试链接验证全流程。',
+          '在 Cloudflare Workers 设置 JD_CONFIG Secret，或使用沙箱测试链接验证全流程。',
       };
     }
 
@@ -221,20 +258,19 @@ export class JdUnionProvider implements AffiliateProvider {
       resolvedUrl = safe.finalUrl;
     }
 
-    const creds = getJdEnvCredentials();
     const promotionCodeReq: Record<string, unknown> = {
       materialId: resolvedUrl,
-      siteId: creds.siteId,
+      siteId: creds!.siteId,
     };
-    if (creds.positionId && /^\d+$/.test(creds.positionId)) {
-      promotionCodeReq.positionId = Number(creds.positionId);
+    if (creds!.positionId) {
+      promotionCodeReq.positionId = Number(creds!.positionId);
     }
 
     const apiRes = await this.callJdApi('jd.union.open.promotion.common.get', {
       promotionCodeReq,
     });
 
-    if (!apiRes.ok) {
+    if (apiRes.ok === false) {
       return {
         ok: false,
         code: apiRes.code,
@@ -289,10 +325,12 @@ export class JdUnionProvider implements AffiliateProvider {
     return {
       ok: true,
       promotionUrl: parsedResult.data.clickURL,
-      deepLink: skuId ? `openapp.jdmobile://virtual?params=${encodeURIComponent(JSON.stringify({category: 'jump', des: 'm', url: parsedResult.data.clickURL}))}` : null,
+      deepLink: skuId
+        ? `openapp.jdmobile://virtual?params=${encodeURIComponent(JSON.stringify({category: 'jump', des: 'm', url: parsedResult.data.clickURL}))}`
+        : null,
       materialTitle: skuId ? `京东商品 #${skuId}` : '京东推广商品',
       materialId: skuId,
-      estimatedCommission: null, // promotion.common.get does not guarantee commission rate; never fabricate 0
+      estimatedCommission: null,
       currency: 'CNY',
       source: 'provider_api',
       notice:
@@ -300,39 +338,26 @@ export class JdUnionProvider implements AffiliateProvider {
     };
   }
 
-  async syncOrders(windowStart: string, windowEnd: string): Promise<ProviderOrderSyncResult> {
-    if (!this.isConfigured()) {
-      return {
-        status: 'blocked',
-        source: 'provider_api',
-        watermark: null,
-        orders: [],
-        errorMessage:
-          'BLOCKED: 未配置京东联盟真实凭证（JD_APP_KEY / JD_APP_SECRET / JD_SITE_ID），无法调用 jd.union.open.order.row.query。',
-      };
-    }
-
-    const startStr = formatShanghaiTimestamp(new Date(windowStart));
-    const endStr = formatShanghaiTimestamp(new Date(windowEnd));
-
+  private async fetchOrderPage(
+    startStr: string,
+    endStr: string,
+    pageIndex: number
+  ): Promise<
+    | {ok: true; orders: NormalizedSyncedOrder[]; hasMore: boolean}
+    | {ok: false; message: string}
+  > {
     const apiRes = await this.callJdApi('jd.union.open.order.row.query', {
       orderReq: {
-        pageIndex: 1,
-        pageSize: 50,
-        type: 3, // Update time dimension for idempotent incremental sync
+        pageIndex,
+        pageSize: PAGE_SIZE,
+        type: 3,
         startTime: startStr,
         endTime: endStr,
       },
     });
 
-    if (!apiRes.ok) {
-      return {
-        status: 'failed',
-        source: 'provider_api',
-        watermark: null,
-        orders: [],
-        errorMessage: apiRes.message,
-      };
+    if (apiRes.ok === false) {
+      return {ok: false, message: apiRes.message};
     }
 
     const wrapper = apiRes.payload.jd_union_open_order_row_query_responce as
@@ -340,13 +365,7 @@ export class JdUnionProvider implements AffiliateProvider {
       | undefined;
 
     if (!wrapper?.queryResult) {
-      return {
-        status: 'failed',
-        source: 'provider_api',
-        watermark: null,
-        orders: [],
-        errorMessage: '京东订单行接口返回结构异常。',
-      };
+      return {ok: false, message: '京东订单行接口返回结构异常。'};
     }
 
     let parsedResult: {
@@ -357,62 +376,61 @@ export class JdUnionProvider implements AffiliateProvider {
     try {
       parsedResult = JSON.parse(wrapper.queryResult);
     } catch {
-      return {
-        status: 'failed',
-        source: 'provider_api',
-        watermark: null,
-        orders: [],
-        errorMessage: '京东订单响应 JSON 解析失败。',
-      };
+      return {ok: false, message: '京东订单响应 JSON 解析失败。'};
     }
 
     if (parsedResult.code !== 200) {
       return {
-        status: 'failed',
-        source: 'provider_api',
-        watermark: null,
-        orders: [],
-        errorMessage: `${parsedResult.message || '订单查询失败'} (code: ${parsedResult.code})`,
+        ok: false,
+        message: `${parsedResult.message || '订单查询失败'} (code: ${parsedResult.code})`,
       };
     }
 
     const rawList = Array.isArray(parsedResult.data) ? parsedResult.data : [];
-    const orders: NormalizedSyncedOrder[] = rawList.map((row) => {
-      const validCode = Number(row.validCode ?? 0);
-      const normalizedStatus = mapJdValidCode(validCode);
-      const lineId = String(row.id || `${row.orderId}_${row.skuId}`);
-      const estMinor = toMinorCents(row.estimateFee);
-      const actualMinor = toMinorCents(row.actualFee);
+    const orders = rawList.map(mapRawOrderRow);
+    const hasMore = rawList.length >= PAGE_SIZE;
+    return {ok: true, orders, hasMore};
+  }
 
+  async syncOrders(windowStart: string, windowEnd: string): Promise<ProviderOrderSyncResult> {
+    if (!this.isConfigured()) {
       return {
-        providerOrderId: String(row.orderId ?? lineId),
-        providerOrderLineId: lineId,
+        status: 'blocked',
         source: 'provider_api',
-        itemTitle: String(row.skuName || `京东商品 #${row.skuId ?? ''}`).slice(0, 140),
-        skuId: row.skuId ? String(row.skuId) : null,
-        rawStatus: `jd_validCode_${validCode}`,
-        normalizedStatus,
-        paidAmountMinor: toMinorCents(row.estimateCosPrice ?? row.price),
-        estimatedCommissionMinor: normalizedStatus === 'invalidated' ? 0 : estMinor,
-        settledCommissionMinor: normalizedStatus === 'settled' ? actualMinor || estMinor : 0,
-        currency: 'CNY',
-        scale: 100,
-        orderedAt: typeof row.orderTime === 'string' ? row.orderTime : new Date().toISOString(),
-        settledAt: typeof row.finishTime === 'string' && row.finishTime ? row.finishTime : null,
-        rawSummary: {
-          validCode,
-          commissionRate: row.commissionRate ?? null,
-          subSideRate: row.subSideRate ?? null,
-          plus: row.plus ?? null,
-        },
+        watermark: null,
+        orders: [],
+        errorMessage: 'BLOCKED: 未配置 JD_CONFIG，无法调用 jd.union.open.order.row.query。',
       };
-    });
+    }
+
+    const startStr = formatShanghaiTimestamp(new Date(windowStart));
+    const endStr = formatShanghaiTimestamp(new Date(windowEnd));
+
+    const allOrders: NormalizedSyncedOrder[] = [];
+    let pageIndex = 1;
+    let hasMore = true;
+
+    while (hasMore && pageIndex <= MAX_PAGES_PER_WINDOW) {
+      const page = await this.fetchOrderPage(startStr, endStr, pageIndex);
+      if (page.ok === false) {
+        return {
+          status: 'failed',
+          source: 'provider_api',
+          watermark: null,
+          orders: [],
+          errorMessage: page.message,
+        };
+      }
+      allOrders.push(...page.orders);
+      hasMore = page.hasMore;
+      pageIndex += 1;
+    }
 
     return {
       status: 'success',
       source: 'provider_api',
       watermark: windowEnd,
-      orders,
+      orders: allOrders,
     };
   }
 
@@ -422,12 +440,11 @@ export class JdUnionProvider implements AffiliateProvider {
       return {
         ok: false,
         verificationState: 'not_configured',
-        message: 'BLOCKED: 尚未配置 JD_APP_KEY / JD_APP_SECRET / JD_SITE_ID 环境变量。',
+        message: 'BLOCKED: 尚未配置 Worker Secret JD_CONFIG。',
         checkedAt,
       };
     }
 
-    // Read-only minimal time window check (last 10 minutes) without creating transactions
     const end = new Date();
     const start = new Date(end.getTime() - 10 * 60_000);
     const res = await this.syncOrders(start.toISOString(), end.toISOString());
@@ -435,7 +452,7 @@ export class JdUnionProvider implements AffiliateProvider {
       return {
         ok: true,
         verificationState: 'verified',
-        message: `PASS: 京东联盟 API 签名与连通性验证通过（近 10 分钟返回 ${res.orders.length} 条订单行）。`,
+        message: `PASS: 京东联盟 API 签名与连通性探测完成（近 10 分钟返回 ${res.orders.length} 条订单行；未做真实下单验证）。`,
         checkedAt,
       };
     }

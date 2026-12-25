@@ -1,0 +1,14 @@
+# 本地 wrangler dev 用（复制为 .dev.vars，勿提交真实密钥）
+
+ENVIRONMENT=development
+SANDBOX_ENABLED=true
+
+# 本地管理 API（仅 development；至少 16 字符）
+LOCAL_DEV_ADMIN_SECRET=change-me-local-dev-only-32chars
+
+# 京东联盟（生产请使用 wrangler secret put JD_CONFIG）
+# JD_CONFIG={"appKey":"your-app-key","appSecret":"your-app-secret","siteId":"your-site-id"}
+
+# Cloudflare Access（生产 wrangler vars；本地可不配）
+# CF_ACCESS_TEAM_DOMAIN=yourteam.cloudflareaccess.com
+# CF_ACCESS_AUD=your-access-application-aud-tag
