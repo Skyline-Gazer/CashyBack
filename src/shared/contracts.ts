@@ -185,7 +185,7 @@ export interface SyncStateDTO {
   windowStart: string;
   windowEnd: string;
   watermark: string | null;
-  status: 'success' | 'failed' | 'blocked';
+  status: 'success' | 'partial' | 'failed' | 'blocked';
   fetchedCount: number;
   upsertedCount: number;
   adjustedCount: number;
@@ -217,7 +217,8 @@ export interface SecurityEventDTO {
 
 export interface AdminAuthStatusDTO {
   authenticated: boolean;
-  authMode: 'env_password' | 'claimed_password' | 'cf_access' | 'needs_setup';
+  authMode: 'cf_access' | 'local_dev';
   needsSetup: boolean;
+  accessConfigured?: boolean;
   repoUrl: string;
 }

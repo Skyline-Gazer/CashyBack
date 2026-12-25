@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
         manifest: {
           id: '/',
-          name: 'CashBack — 个人多平台 CPS 转链机器人',
-          short_name: 'CashBack',
-          description: '个人多平台 CPS 转链工具，支持自动平台识别、快捷指令分享转链与私有佣金账本。',
+          name: 'CashyBack — 个人 CPS 返佣聚合',
+          short_name: 'CashyBack',
+          description: '个人 CPS 返佣聚合工具，支持京东联盟转链、快捷指令与私有佣金账本。',
           theme_color: '#0F766E',
           background_color: '#F8FAFC',
           display: 'standalone',

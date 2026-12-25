@@ -77,7 +77,8 @@ export const PublicConverterView: React.FC<PublicConverterViewProps> = ({
     let active = true;
     fetch('/api/v1/providers')
       .then((r) => r.json())
-      .then((data) => {
+      .then((raw) => {
+        const data = raw as {ok?: boolean; providers?: PublicProviderInfo[]};
         if (active && data?.ok && Array.isArray(data.providers)) {
           setProviders(data.providers);
         }
@@ -405,7 +406,7 @@ export const PublicConverterView: React.FC<PublicConverterViewProps> = ({
           )}
 
           {/* Ambiguous Input Picker (FR-01 deterministic selection) */}
-          {result && !result.ok && result.code === 'AMBIGUOUS_INPUT' && result.candidates && (
+          {result?.ok === false && result.code === 'AMBIGUOUS_INPUT' && result.candidates && (
             <div
               aria-live="polite"
               className="rounded-2xl bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800/70 p-5 sm:p-6 space-y-4"
@@ -446,7 +447,7 @@ export const PublicConverterView: React.FC<PublicConverterViewProps> = ({
           )}
 
           {/* Error & Honest Non-Promotional Fallback State */}
-          {result && !result.ok && result.code !== 'AMBIGUOUS_INPUT' && (
+          {result?.ok === false && result.code !== 'AMBIGUOUS_INPUT' && (
             <div
               role="alert"
               className="rounded-2xl bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/60 p-5 sm:p-6 space-y-4"
