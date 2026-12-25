@@ -500,7 +500,14 @@ export function createApp() {
       parsed.data.providerId,
       parsed.data.windowHours ?? 24
     );
-    return c.json({ok: result.ok, sync: result.sync, message: result.message});
+    return c.json({
+      ok: result.ok,
+      syncOutcome: result.syncOutcome,
+      sync: result.sync,
+      message: result.message,
+      manualCoverage: result.manualCoverage,
+      continuationHint: result.continuationHint,
+    });
   });
 
   adminApi.get('/sync/history', async (c) => {

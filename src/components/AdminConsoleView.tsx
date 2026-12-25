@@ -75,7 +75,10 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
   const [syncHistory, setSyncHistory] = useState<SyncStateDTO[]>([]);
   const [securityEvents, setSecurityEvents] = useState<SecurityEventDTO[]>([]);
   const [loadingData, setLoadingData] = useState(false);
-  const [actionNotice, setActionNotice] = useState<{type: 'ok' | 'error'; text: string} | null>(null);
+  const [actionNotice, setActionNotice] = useState<{
+    type: 'ok' | 'partial' | 'error';
+    text: string;
+  } | null>(null);
   const [syncingProvider, setSyncingProvider] = useState<PlatformId | null>(null);
   const [probingProvider, setProbingProvider] = useState<PlatformId | null>(null);
   const [expandedOrderId, setExpandedOrderId] = useState<number | null>(null);
@@ -204,13 +207,36 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
       const resp = await fetch('/api/v1/admin/sync', {
         method: 'POST',
         headers: {'Content-Type': 'application/json', ...authHeaders()},
-        body: JSON.stringify({providerId, windowHours: 72}),
+        body: JSON.stringify({providerId, windowHours: 24}),
       });
-      const data = (await resp.json()) as {ok?: boolean; message?: string};
-      setActionNotice({
-        type: data.ok ? 'ok' : 'error',
-        text: data.message || (data.ok ? '同步已完成' : '同步受阻或失败'),
-      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        syncOutcome?: string;
+        message?: string;
+        continuationHint?: string;
+        manualCoverage?: {
+          coveredOldestStartIso?: string | null;
+          coveredNewestEndIso?: string | null;
+          remainingOlderFromIso?: string | null;
+        };
+      };
+      const outcome = data.syncOutcome ?? (data.ok ? 'completed' : 'failed');
+      const noticeType =
+        outcome === 'completed' ? 'ok' : outcome === 'partial' ? 'partial' : 'error';
+      let text = data.message || (noticeType === 'ok' ? '同步已完成' : '同步受阻或失败');
+      if (noticeType === 'partial' && data.manualCoverage) {
+        const c = data.manualCoverage;
+        if (c.coveredOldestStartIso && c.coveredNewestEndIso) {
+          text += `\n已覆盖：${formatDateTime(c.coveredOldestStartIso)} ～ ${formatDateTime(c.coveredNewestEndIso)}`;
+        }
+        if (c.remainingOlderFromIso) {
+          text += `\n未查时段起始于：${formatDateTime(c.remainingOlderFromIso)}`;
+        }
+        if (data.continuationHint) {
+          text += `\n${data.continuationHint}`;
+        }
+      }
+      setActionNotice({type: noticeType, text});
       if (providerId === 'sandbox' && data.ok) {
         setOriginFilter('sandbox_test');
       }
@@ -491,10 +517,12 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
           {actionNotice && (
             <div
               role="status"
-              className={`rounded-xl border px-4 py-3 text-sm ${
+              className={`rounded-xl border px-4 py-3 text-sm whitespace-pre-wrap ${
                 actionNotice.type === 'ok'
                   ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
-                  : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
+                  : actionNotice.type === 'partial'
+                    ? 'border-sky-200 dark:border-sky-900/60 bg-sky-50/70 dark:bg-sky-950/30 text-sky-900 dark:text-sky-200'
+                    : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
               }`}
             >
               {actionNotice.text}

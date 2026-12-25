@@ -5,7 +5,12 @@ import {ensureSchemaAndSeed} from '../db/database.ts';
 import {recordSyncRun, upsertSyncedOrders} from '../ledger/ledgerService.ts';
 import {JdUnionProvider} from '../providers/jdProvider.ts';
 import {createProviders} from '../providers/registry.ts';
-import {isJdConfiguredEarly, runJdBoundedSync} from './jdBoundedSync.ts';
+import {
+  isJdConfiguredEarly,
+  runJdBoundedSync,
+  type ManualSyncCoverage,
+  type SyncRunOutcome,
+} from './jdBoundedSync.ts';
 
 export async function runJdScheduledSync(env: Env): Promise<void> {
   if (!isJdConfiguredEarly(env)) {
@@ -28,8 +33,11 @@ export async function runManualProviderSync(
   windowHours: number
 ): Promise<{
   ok: boolean;
+  syncOutcome: SyncRunOutcome | 'success' | 'blocked';
   message: string;
   sync: Awaited<ReturnType<typeof recordSyncRun>>;
+  manualCoverage?: ManualSyncCoverage;
+  continuationHint?: string;
 }> {
   bindWorkerContext(env);
   await ensureSchemaAndSeed();
@@ -49,7 +57,12 @@ export async function runManualProviderSync(
         adjustedCount: 0,
         errorMessage: 'BLOCKED: 未配置 JD_CONFIG',
       });
-      return {ok: false, message: stateRecord.errorMessage ?? '未配置京东凭证', sync: stateRecord};
+      return {
+        ok: false,
+        syncOutcome: 'blocked',
+        message: stateRecord.errorMessage ?? '未配置京东凭证',
+        sync: stateRecord,
+      };
     }
 
     const result = await runJdBoundedSync(env, jd, {
@@ -59,22 +72,53 @@ export async function runManualProviderSync(
       recordPerWindow: false,
     });
 
+    const cov = result.manualCoverage;
+    const recordWindowStart =
+      cov?.coveredOldestStartIso ??
+      cov?.requestedStartIso ??
+      new Date(Date.now() - windowHours * 3600_000).toISOString();
+    const recordWindowEnd =
+      cov?.coveredNewestEndIso ?? cov?.requestedEndIso ?? new Date().toISOString();
+
+    let detailMessage = result.message;
+    if (result.outcome === 'partial' && cov) {
+      const covered =
+        cov.coveredOldestStartIso && cov.coveredNewestEndIso
+          ? `${cov.coveredOldestStartIso} ～ ${cov.coveredNewestEndIso}`
+          : '（尚无完整覆盖时段）';
+      detailMessage = `${result.message} 实际覆盖：${covered}。`;
+      if (result.continuationHint) {
+        detailMessage += ` ${result.continuationHint}`;
+      }
+    }
+    detailMessage += `（手动同步未修改自动游标；API ${result.apiRequestsUsed} 次）`;
+
     const lastRun = await recordSyncRun({
       providerId: 'jd',
       source: 'provider_api',
-      windowStart: new Date(Date.now() - windowHours * 3600_000).toISOString(),
-      windowEnd: new Date().toISOString(),
-      watermark: result.outcome === 'completed' ? new Date().toISOString() : null,
+      windowStart: recordWindowStart,
+      windowEnd: recordWindowEnd,
+      watermark: result.outcome === 'completed' ? recordWindowEnd : null,
       status: result.outcome === 'completed' ? 'success' : result.outcome === 'partial' ? 'partial' : 'failed',
       fetchedCount: result.totalFetched,
       upsertedCount: result.totalUpserted,
       adjustedCount: result.totalAdjusted,
-      errorMessage: result.outcome === 'failed' ? result.message : null,
+      errorMessage:
+        result.outcome === 'partial'
+          ? cov?.remainingOlderFromIso
+            ? `尚有早于 ${cov.remainingOlderFromIso} 的时段未查`
+            : result.message
+          : result.outcome === 'failed'
+            ? result.message
+            : null,
     });
 
     return {
-      ok: result.outcome === 'completed' || result.outcome === 'partial',
-      message: `${result.message}（手动同步未修改自动游标；API ${result.apiRequestsUsed} 次）`,
+      ok: result.outcome === 'completed',
+      syncOutcome: result.outcome,
+      message: detailMessage,
+      manualCoverage: cov,
+      continuationHint: result.continuationHint,
       sync: lastRun,
     };
   }
@@ -112,6 +156,7 @@ export async function runManualProviderSync(
 
   return {
     ok: syncResult.status === 'success',
+    syncOutcome: syncResult.status === 'success' ? 'completed' : 'failed',
     message:
       syncResult.status === 'success'
         ? `同步完成：拉取 ${syncResult.orders.length} 条，新增 ${upsertedCount} 条，调账/状态更新 ${adjustedCount} 条（幂等去重）。`

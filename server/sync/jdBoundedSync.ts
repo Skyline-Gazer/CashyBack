@@ -11,6 +11,7 @@ import type {NormalizedSyncedOrder} from '../providers/types.ts';
 import {
   DEFAULT_LOOKBACK_MS,
   MAX_JD_API_REQUESTS_PER_RUN,
+  MAX_ORDER_ROWS_UPSERT_PER_RUN,
   MAX_WINDOW_MS,
   OVERLAP_MS,
 } from './jdSyncConstants.ts';
@@ -83,7 +84,7 @@ export function buildAutoSyncQueue(
 
 export function buildManualSyncQueue(windowHours: number, now: Date): WindowWorkItem[] {
   const start = new Date(now.getTime() - windowHours * 3600_000);
-  return chunkTimeWindows(start, now);
+  return chunkTimeWindows(start, now).reverse();
 }
 
 /**
@@ -148,6 +149,14 @@ export interface RunJdSyncOptions {
   budget?: RequestBudget;
 }
 
+export interface ManualSyncCoverage {
+  requestedStartIso: string;
+  requestedEndIso: string;
+  coveredNewestEndIso: string | null;
+  coveredOldestStartIso: string | null;
+  remainingOlderFromIso: string | null;
+}
+
 export interface RunJdSyncResult {
   outcome: SyncRunOutcome;
   message: string;
@@ -156,6 +165,54 @@ export interface RunJdSyncResult {
   totalFetched: number;
   totalUpserted: number;
   totalAdjusted: number;
+  manualCoverage?: ManualSyncCoverage;
+  continuationHint?: string;
+}
+
+function buildManualCoverage(
+  windowHours: number,
+  now: Date,
+  queue: WindowWorkItem[],
+  windowsCompleted: number,
+  nextQueueIndex: number
+): ManualSyncCoverage {
+  const requestedStartIso = new Date(now.getTime() - windowHours * 3600_000).toISOString();
+  const requestedEndIso = now.toISOString();
+  if (windowsCompleted === 0) {
+    const pending = queue[nextQueueIndex];
+    return {
+      requestedStartIso,
+      requestedEndIso,
+      coveredNewestEndIso: null,
+      coveredOldestStartIso: null,
+      remainingOlderFromIso: pending?.windowStartIso ?? requestedStartIso,
+    };
+  }
+  const newestWindow = queue[0]!;
+  const oldestCompleted = queue[windowsCompleted - 1]!;
+  const remaining =
+    nextQueueIndex < queue.length ? queue[nextQueueIndex]!.windowStartIso : null;
+  return {
+    requestedStartIso,
+    requestedEndIso,
+    coveredNewestEndIso: newestWindow.windowEndIso,
+    coveredOldestStartIso: oldestCompleted.windowStartIso,
+    remainingOlderFromIso: remaining,
+  };
+}
+
+function manualContinuationHint(
+  coverage: ManualSyncCoverage,
+  outcome: SyncRunOutcome
+): string | undefined {
+  if (outcome !== 'partial') return undefined;
+  if (coverage.remainingOlderFromIso) {
+    return (
+      '本次 API 预算已用尽。请再次点击「同步订单」续查最近 24 小时；' +
+      '更早历史由定时任务从游标向后补全，手动同步不会改动自动游标。'
+    );
+  }
+  return '当前时间窗口分页未完成。请稍后再次点击「同步订单」重试最近 24 小时。';
 }
 
 export async function runJdBoundedSync(
@@ -171,9 +228,10 @@ export async function runJdBoundedSync(
     ? await getJdSyncProgress('jd')
     : {cursorEndIso: null, pending: null};
 
+  const manualWindowHours = options.windowHours ?? 24;
   const queue =
     options.mode === 'manual'
-      ? buildManualSyncQueue(options.windowHours ?? 24, now)
+      ? buildManualSyncQueue(manualWindowHours, now)
       : buildAutoSyncQueue(progress, now);
 
   let outcome: SyncRunOutcome = 'completed';
@@ -185,9 +243,30 @@ export async function runJdBoundedSync(
     ? progress.cursorEndIso
     : null;
   let queueIndex = 0;
+  let orderUpsertBudget = MAX_ORDER_ROWS_UPSERT_PER_RUN;
+
+  const attachManualMeta = (
+    base: RunJdSyncResult,
+    partialIndex: number
+  ): RunJdSyncResult => {
+    if (options.mode !== 'manual') return base;
+    const coverage = buildManualCoverage(
+      manualWindowHours,
+      now,
+      queue,
+      windowsCompleted,
+      partialIndex
+    );
+    const continuationHint = manualContinuationHint(coverage, base.outcome);
+    return {...base, manualCoverage: coverage, continuationHint};
+  };
 
   for (; queueIndex < queue.length; queueIndex++) {
     if (budget.remaining <= 0) {
+      outcome = 'partial';
+      break;
+    }
+    if (orderUpsertBudget <= 0) {
       outcome = 'partial';
       break;
     }
@@ -210,21 +289,67 @@ export async function runJdBoundedSync(
           errorMessage: windowResult.errorMessage ?? '京东窗口同步失败',
         });
       }
-      return {
-        outcome: 'failed',
-        message: windowResult.errorMessage ?? '京东窗口同步失败',
-        apiRequestsUsed: budget.used,
-        windowsCompleted,
-        totalFetched,
-        totalUpserted,
-        totalAdjusted,
-      };
+      return attachManualMeta(
+        {
+          outcome: 'failed',
+          message: windowResult.errorMessage ?? '京东窗口同步失败',
+          apiRequestsUsed: budget.used,
+          windowsCompleted,
+          totalFetched,
+          totalUpserted,
+          totalAdjusted,
+        },
+        queueIndex
+      );
     }
 
-    const stats = await upsertSyncedOrders('jd', windowResult.orders);
-    totalFetched += windowResult.orders.length;
+    const ordersToWrite =
+      windowResult.orders.length > orderUpsertBudget
+        ? windowResult.orders.slice(0, orderUpsertBudget)
+        : windowResult.orders;
+    const d1Truncated = ordersToWrite.length < windowResult.orders.length;
+
+    const stats = await upsertSyncedOrders('jd', ordersToWrite);
+    orderUpsertBudget -= ordersToWrite.length;
+    totalFetched += ordersToWrite.length;
     totalUpserted += stats.upsertedCount;
     totalAdjusted += stats.adjustedCount;
+
+    if (d1Truncated || orderUpsertBudget <= 0) {
+      outcome = 'partial';
+      if (windowResult.outcome === 'completed') {
+        windowsCompleted += 1;
+        if (recordPerWindow) {
+          await recordSyncRun({
+            providerId: 'jd',
+            source: 'provider_api',
+            windowStart: item.windowStartIso,
+            windowEnd: item.windowEndIso,
+            watermark: item.windowEndIso,
+            status: 'partial',
+            fetchedCount: ordersToWrite.length,
+            upsertedCount: stats.upsertedCount,
+            adjustedCount: stats.adjustedCount,
+            errorMessage: `D1 写入预算已用尽，本窗口尚有 ${windowResult.orders.length - ordersToWrite.length} 条未入库`,
+          });
+        }
+        return attachManualMeta(
+          {
+            outcome: 'partial',
+            message:
+              options.mode === 'manual'
+                ? `部分完成：最新时段已写入 ${ordersToWrite.length} 条，D1 单次写入上限已达，请再次手动同步续查。`
+                : `部分完成：D1 写入预算已用尽（窗口 ${item.windowStartIso}～${item.windowEndIso}）。`,
+            apiRequestsUsed: budget.used,
+            windowsCompleted,
+            totalFetched,
+            totalUpserted,
+            totalAdjusted,
+          },
+          queueIndex + 1
+        );
+      }
+    }
 
     if (windowResult.outcome === 'partial') {
       if (recordPerWindow) {
@@ -253,15 +378,22 @@ export async function runJdBoundedSync(
         });
       }
 
-      return {
-        outcome: 'partial',
-        message: `部分完成：窗口 ${item.windowStartIso}～${item.windowEndIso} 分页未完成，已持久化续传点。`,
-        apiRequestsUsed: budget.used,
-        windowsCompleted,
-        totalFetched,
-        totalUpserted,
-        totalAdjusted,
-      };
+      const manualPartialMsg = options.updateAutoProgress
+        ? `部分完成：窗口 ${item.windowStartIso}～${item.windowEndIso} 分页未完成，已持久化续传点。`
+        : `部分完成：最新时段 ${item.windowStartIso}～${item.windowEndIso} 分页未完成（手动同步不保存断点，请稍后重试）。`;
+
+      return attachManualMeta(
+        {
+          outcome: 'partial',
+          message: manualPartialMsg,
+          apiRequestsUsed: budget.used,
+          windowsCompleted,
+          totalFetched,
+          totalUpserted,
+          totalAdjusted,
+        },
+        queueIndex
+      );
     }
 
     windowsCompleted += 1;
@@ -294,27 +426,38 @@ export async function runJdBoundedSync(
     }
   }
 
-  if (outcome === 'partial' && queueIndex < queue.length - 1) {
-    return {
-      outcome: 'partial',
-      message: `部分完成：已同步 ${windowsCompleted} 个时间窗口，API 预算已用尽，下次 Cron 继续后续窗口。`,
+  if (outcome === 'partial' && queueIndex < queue.length) {
+    const cronMsg = `部分完成：已同步 ${windowsCompleted} 个时间窗口，API 预算已用尽，下次 Cron 继续后续窗口。`;
+    const manualMsg =
+      windowsCompleted > 0
+        ? `部分完成：已覆盖最近 ${windowsCompleted} 个小时段（从新到旧），更早时段未查完。`
+        : '部分完成：API 预算已用尽，未能拉取订单。';
+    return attachManualMeta(
+      {
+        outcome: 'partial',
+        message: options.mode === 'manual' ? manualMsg : cronMsg,
+        apiRequestsUsed: budget.used,
+        windowsCompleted,
+        totalFetched,
+        totalUpserted,
+        totalAdjusted,
+      },
+      queueIndex
+    );
+  }
+
+  return attachManualMeta(
+    {
+      outcome: 'completed',
+      message: `同步完成：${windowsCompleted} 个窗口，拉取 ${totalFetched} 条，新增 ${totalUpserted} 条，调账 ${totalAdjusted} 条。`,
       apiRequestsUsed: budget.used,
       windowsCompleted,
       totalFetched,
       totalUpserted,
       totalAdjusted,
-    };
-  }
-
-  return {
-    outcome: 'completed',
-    message: `同步完成：${windowsCompleted} 个窗口，拉取 ${totalFetched} 条，新增 ${totalUpserted} 条，调账 ${totalAdjusted} 条。`,
-    apiRequestsUsed: budget.used,
-    windowsCompleted,
-    totalFetched,
-    totalUpserted,
-    totalAdjusted,
-  };
+    },
+    queue.length
+  );
 }
 
 export function isJdConfiguredEarly(env: Env): boolean {

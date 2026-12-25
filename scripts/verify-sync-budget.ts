@@ -6,6 +6,7 @@ import {getDb} from '../server/db/context.ts';
 import {JdUnionProvider} from '../server/providers/jdProvider.ts';
 import {
   buildAutoSyncQueue,
+  buildManualSyncQueue,
   chunkTimeWindows,
   createBudget,
   runJdBoundedSync,
@@ -178,6 +179,42 @@ export async function runSyncBudgetTests(envIn?: Env) {
   });
   const afterManual = await getJdSyncProgress('jd');
   assert.equal(afterManual.cursorEndIso, cursorBefore);
+
+  // --- Manual queue is newest-first ---
+  const manualQ = buildManualSyncQueue(3, base);
+  assert.equal(manualQ.length, 3);
+  assert.ok(manualQ[0]!.windowEndIso >= manualQ[1]!.windowEndIso);
+  assert.ok(manualQ[1]!.windowEndIso >= manualQ[2]!.windowEndIso);
+
+  // --- Manual sync under API budget still ingests latest-window orders ---
+  await getDb().prepare('DELETE FROM orders WHERE provider_id = ?').bind('jd').run();
+  const jdLatest = new JdUnionProvider(env);
+  let manualApiCalls = 0;
+  jdLatest.setOrderPageFetcherForTests(async () => {
+    manualApiCalls += 1;
+    if (manualApiCalls === 1) {
+      return {ok: true, orders: [mockOrder('LATEST-1')], hasMore: false};
+    }
+    return {ok: true, orders: [], hasMore: false};
+  });
+
+  const manualRun = await runJdBoundedSync(env, jdLatest, {
+    mode: 'manual',
+    windowHours: 24,
+    updateAutoProgress: false,
+    recordPerWindow: false,
+    budget: createBudget(5),
+  });
+  assert.equal(manualRun.outcome, 'partial');
+  assert.ok(manualApiCalls >= 1 && manualApiCalls <= 5);
+  const latestRow = await getDb()
+    .prepare(
+      `SELECT provider_order_line_id FROM orders WHERE provider_id = 'jd' AND provider_order_line_id = ?`
+    )
+    .bind('LATEST-1')
+    .first();
+  assert.ok(latestRow, '最新时间窗口订单应已入库');
+  assert.ok(manualRun.manualCoverage?.coveredNewestEndIso);
 
   // --- Idempotent upsert ---
   const order = mockOrder('IDEM-1');
