@@ -1,102 +1,25 @@
 import type {PlatformId} from '../../src/shared/contracts.ts';
 import type {Env} from '../env.ts';
-import {
-  recordSyncRun,
-  setSyncCursor,
-  upsertSyncedOrders,
-  getSyncCursor,
-} from '../ledger/ledgerService.ts';
-import {createProviders} from '../providers/registry.ts';
 import {bindWorkerContext} from '../db/context.ts';
 import {ensureSchemaAndSeed} from '../db/database.ts';
-
-const OVERLAP_MS = 15 * 60 * 1000;
-const MAX_WINDOW_MS = 60 * 60 * 1000;
-const DEFAULT_LOOKBACK_MS = 72 * 60 * 60 * 1000;
-
-function chunkWindows(start: Date, end: Date): Array<{start: Date; end: Date}> {
-  const chunks: Array<{start: Date; end: Date}> = [];
-  let cursor = start.getTime();
-  const endMs = end.getTime();
-  while (cursor < endMs) {
-    const chunkEnd = Math.min(cursor + MAX_WINDOW_MS, endMs);
-    chunks.push({start: new Date(cursor), end: new Date(chunkEnd)});
-    cursor = chunkEnd;
-  }
-  return chunks;
-}
+import {recordSyncRun, upsertSyncedOrders} from '../ledger/ledgerService.ts';
+import {JdUnionProvider} from '../providers/jdProvider.ts';
+import {createProviders} from '../providers/registry.ts';
+import {isJdConfiguredEarly, runJdBoundedSync} from './jdBoundedSync.ts';
 
 export async function runJdScheduledSync(env: Env): Promise<void> {
-  bindWorkerContext(env);
-  await ensureSchemaAndSeed();
-
-  const providers = createProviders(env);
-  const jd = providers.find((p) => p.id === 'jd');
-  if (!jd || !jd.isConfigured()) {
+  if (!isJdConfiguredEarly(env)) {
     return;
   }
 
-  const now = new Date();
-  const storedCursor = await getSyncCursor('jd');
-  let windowStart: Date;
-  if (storedCursor) {
-    windowStart = new Date(new Date(storedCursor).getTime() - OVERLAP_MS);
-  } else {
-    windowStart = new Date(now.getTime() - DEFAULT_LOOKBACK_MS);
-  }
-  const windowEnd = now;
+  bindWorkerContext(env);
+  await ensureSchemaAndSeed();
 
-  const chunks = chunkWindows(windowStart, windowEnd);
-  let totalFetched = 0;
-  let totalUpserted = 0;
-  let totalAdjusted = 0;
-  let lastSuccessEnd: string | null = null;
-
-  for (const chunk of chunks) {
-    const syncResult = await jd.syncOrders(chunk.start.toISOString(), chunk.end.toISOString());
-    if (syncResult.status !== 'success') {
-      await recordSyncRun({
-        providerId: 'jd',
-        source: syncResult.source,
-        windowStart: chunk.start.toISOString(),
-        windowEnd: chunk.end.toISOString(),
-        watermark: null,
-        status: syncResult.status === 'blocked' ? 'blocked' : 'failed',
-        fetchedCount: 0,
-        upsertedCount: 0,
-        adjustedCount: 0,
-        errorMessage: syncResult.errorMessage ?? 'cron sync failed',
-      });
-      return;
-    }
-
-    const stats = await upsertSyncedOrders('jd', syncResult.orders);
-    totalFetched += syncResult.orders.length;
-    totalUpserted += stats.upsertedCount;
-    totalAdjusted += stats.adjustedCount;
-    lastSuccessEnd = chunk.end.toISOString();
-
-    await recordSyncRun({
-      providerId: 'jd',
-      source: syncResult.source,
-      windowStart: chunk.start.toISOString(),
-      windowEnd: chunk.end.toISOString(),
-      watermark: syncResult.watermark,
-      status: 'success',
-      fetchedCount: syncResult.orders.length,
-      upsertedCount: stats.upsertedCount,
-      adjustedCount: stats.adjustedCount,
-      errorMessage: null,
-    });
-  }
-
-  if (lastSuccessEnd) {
-    await setSyncCursor('jd', lastSuccessEnd);
-  }
-
-  void totalFetched;
-  void totalUpserted;
-  void totalAdjusted;
+  const jd = new JdUnionProvider(env);
+  await runJdBoundedSync(env, jd, {
+    mode: 'cron',
+    updateAutoProgress: true,
+  });
 }
 
 export async function runManualProviderSync(
@@ -110,6 +33,51 @@ export async function runManualProviderSync(
 }> {
   bindWorkerContext(env);
   await ensureSchemaAndSeed();
+
+  if (providerId === 'jd') {
+    const jd = new JdUnionProvider(env);
+    if (!jd.isConfigured()) {
+      const stateRecord = await recordSyncRun({
+        providerId: 'jd',
+        source: 'provider_api',
+        windowStart: new Date().toISOString(),
+        windowEnd: new Date().toISOString(),
+        watermark: null,
+        status: 'blocked',
+        fetchedCount: 0,
+        upsertedCount: 0,
+        adjustedCount: 0,
+        errorMessage: 'BLOCKED: 未配置 JD_CONFIG',
+      });
+      return {ok: false, message: stateRecord.errorMessage ?? '未配置京东凭证', sync: stateRecord};
+    }
+
+    const result = await runJdBoundedSync(env, jd, {
+      mode: 'manual',
+      windowHours,
+      updateAutoProgress: false,
+      recordPerWindow: false,
+    });
+
+    const lastRun = await recordSyncRun({
+      providerId: 'jd',
+      source: 'provider_api',
+      windowStart: new Date(Date.now() - windowHours * 3600_000).toISOString(),
+      windowEnd: new Date().toISOString(),
+      watermark: result.outcome === 'completed' ? new Date().toISOString() : null,
+      status: result.outcome === 'completed' ? 'success' : result.outcome === 'partial' ? 'partial' : 'failed',
+      fetchedCount: result.totalFetched,
+      upsertedCount: result.totalUpserted,
+      adjustedCount: result.totalAdjusted,
+      errorMessage: result.outcome === 'failed' ? result.message : null,
+    });
+
+    return {
+      ok: result.outcome === 'completed' || result.outcome === 'partial',
+      message: `${result.message}（手动同步未修改自动游标；API ${result.apiRequestsUsed} 次）`,
+      sync: lastRun,
+    };
+  }
 
   const providers = createProviders(env);
   const provider = providers.find((p) => p.id === providerId);
@@ -141,10 +109,6 @@ export async function runManualProviderSync(
     adjustedCount,
     errorMessage: syncResult.errorMessage ?? null,
   });
-
-  if (syncResult.status === 'success' && provider.id === 'jd') {
-    await setSyncCursor('jd', end.toISOString());
-  }
 
   return {
     ok: syncResult.status === 'success',

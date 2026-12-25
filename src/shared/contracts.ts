@@ -185,7 +185,7 @@ export interface SyncStateDTO {
   windowStart: string;
   windowEnd: string;
   watermark: string | null;
-  status: 'success' | 'failed' | 'blocked';
+  status: 'success' | 'partial' | 'failed' | 'blocked';
   fetchedCount: number;
   upsertedCount: number;
   adjustedCount: number;

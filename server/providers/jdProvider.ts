@@ -10,6 +10,7 @@ import {
   type JdConfig,
 } from '../config/jdConfig.ts';
 import type {Env} from '../env.ts';
+import {JD_PAGE_SIZE} from '../sync/jdSyncConstants.ts';
 import {isDomainInAllowlist, resolveAllowlistedShortUrl} from '../security/guards.ts';
 import type {
   AffiliateProvider,
@@ -21,8 +22,17 @@ import type {
 } from './types.ts';
 
 const JD_GATEWAY = 'https://api.jd.com/routerjson';
-const PAGE_SIZE = 50;
-const MAX_PAGES_PER_WINDOW = 20;
+const PAGE_SIZE = JD_PAGE_SIZE;
+
+export type JdOrderPageFetchResult =
+  | {ok: true; orders: NormalizedSyncedOrder[]; hasMore: boolean}
+  | {ok: false; message: string};
+
+export type JdOrderPageFetcher = (
+  startStr: string,
+  endStr: string,
+  pageIndex: number
+) => Promise<JdOrderPageFetchResult>;
 
 const JD_DOMAINS = [
   'item.jd.com',
@@ -140,7 +150,14 @@ export class JdUnionProvider implements AffiliateProvider {
     deepLink: true,
   };
 
+  /** Test-only: inject mock pagination without network */
+  private testPageFetcher: JdOrderPageFetcher | null = null;
+
   constructor(private readonly env: Env) {}
+
+  setOrderPageFetcherForTests(fetcher: JdOrderPageFetcher | null): void {
+    this.testPageFetcher = fetcher;
+  }
 
   isConfigured(): boolean {
     return isJdConfigured(getJdConfig(this.env));
@@ -342,10 +359,10 @@ export class JdUnionProvider implements AffiliateProvider {
     startStr: string,
     endStr: string,
     pageIndex: number
-  ): Promise<
-    | {ok: true; orders: NormalizedSyncedOrder[]; hasMore: boolean}
-    | {ok: false; message: string}
-  > {
+  ): Promise<JdOrderPageFetchResult> {
+    if (this.testPageFetcher) {
+      return this.testPageFetcher(startStr, endStr, pageIndex);
+    }
     const apiRes = await this.callJdApi('jd.union.open.order.row.query', {
       orderReq: {
         pageIndex,
@@ -392,6 +409,93 @@ export class JdUnionProvider implements AffiliateProvider {
     return {ok: true, orders, hasMore};
   }
 
+  /**
+   * Paginate one JD order time window with a hard cap on API calls.
+   * Official rule: page full (pageSize) => likely more pages; empty partial page => done.
+   */
+  async fetchOrderWindowPages(
+    windowStart: string,
+    windowEnd: string,
+    startPageIndex: number,
+    maxApiRequests: number
+  ): Promise<{
+    outcome: 'completed' | 'partial' | 'failed';
+    orders: NormalizedSyncedOrder[];
+    requestsUsed: number;
+    nextPageIndex: number | null;
+    errorMessage?: string;
+  }> {
+    if (!this.isConfigured()) {
+      return {
+        outcome: 'failed',
+        orders: [],
+        requestsUsed: 0,
+        nextPageIndex: null,
+        errorMessage: 'BLOCKED: 未配置 JD_CONFIG',
+      };
+    }
+    if (maxApiRequests <= 0) {
+      return {
+        outcome: 'partial',
+        orders: [],
+        requestsUsed: 0,
+        nextPageIndex: startPageIndex,
+        errorMessage: 'API 请求预算已用尽',
+      };
+    }
+
+    const startStr = formatShanghaiTimestamp(new Date(windowStart));
+    const endStr = formatShanghaiTimestamp(new Date(windowEnd));
+    const allOrders: NormalizedSyncedOrder[] = [];
+    let pageIndex = startPageIndex;
+    let requestsUsed = 0;
+    let hasMore = true;
+
+    while (hasMore) {
+      if (requestsUsed >= maxApiRequests) {
+        return {
+          outcome: 'partial',
+          orders: allOrders,
+          requestsUsed,
+          nextPageIndex: pageIndex,
+          errorMessage: 'API 请求预算已用尽',
+        };
+      }
+
+      const page = await this.fetchOrderPage(startStr, endStr, pageIndex);
+      requestsUsed += 1;
+
+      if (page.ok === false) {
+        return {
+          outcome: 'failed',
+          orders: allOrders,
+          requestsUsed,
+          nextPageIndex: null,
+          errorMessage: page.message,
+        };
+      }
+
+      allOrders.push(...page.orders);
+      hasMore = page.hasMore;
+      if (!hasMore) {
+        return {
+          outcome: 'completed',
+          orders: allOrders,
+          requestsUsed,
+          nextPageIndex: null,
+        };
+      }
+      pageIndex += 1;
+    }
+
+    return {
+      outcome: 'completed',
+      orders: allOrders,
+      requestsUsed,
+      nextPageIndex: null,
+    };
+  }
+
   async syncOrders(windowStart: string, windowEnd: string): Promise<ProviderOrderSyncResult> {
     if (!this.isConfigured()) {
       return {
@@ -403,34 +507,33 @@ export class JdUnionProvider implements AffiliateProvider {
       };
     }
 
-    const startStr = formatShanghaiTimestamp(new Date(windowStart));
-    const endStr = formatShanghaiTimestamp(new Date(windowEnd));
-
-    const allOrders: NormalizedSyncedOrder[] = [];
-    let pageIndex = 1;
-    let hasMore = true;
-
-    while (hasMore && pageIndex <= MAX_PAGES_PER_WINDOW) {
-      const page = await this.fetchOrderPage(startStr, endStr, pageIndex);
-      if (page.ok === false) {
-        return {
-          status: 'failed',
-          source: 'provider_api',
-          watermark: null,
-          orders: [],
-          errorMessage: page.message,
-        };
-      }
-      allOrders.push(...page.orders);
-      hasMore = page.hasMore;
-      pageIndex += 1;
+    const bounded = await this.fetchOrderWindowPages(windowStart, windowEnd, 1, 30);
+    if (bounded.outcome === 'failed') {
+      return {
+        status: 'failed',
+        source: 'provider_api',
+        watermark: null,
+        orders: [],
+        errorMessage: bounded.errorMessage,
+      };
+    }
+    if (bounded.outcome === 'partial') {
+      return {
+        status: 'failed',
+        source: 'provider_api',
+        watermark: null,
+        orders: bounded.orders,
+        errorMessage:
+          bounded.errorMessage ||
+          `窗口未完整同步（停在第 ${bounded.nextPageIndex} 页），不得标记为 success。`,
+      };
     }
 
     return {
       status: 'success',
       source: 'provider_api',
       watermark: windowEnd,
-      orders: allOrders,
+      orders: bounded.orders,
     };
   }
 

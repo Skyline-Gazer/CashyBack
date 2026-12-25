@@ -188,7 +188,7 @@ export async function recordSyncRun(params: {
   windowStart: string;
   windowEnd: string;
   watermark: string | null;
-  status: 'success' | 'failed' | 'blocked';
+  status: 'success' | 'partial' | 'failed' | 'blocked';
   fetchedCount: number;
   upsertedCount: number;
   adjustedCount: number;
@@ -437,7 +437,7 @@ export async function listSyncHistory(limit = 30): Promise<SyncStateDTO[]> {
     windowStart: String(r.window_start),
     windowEnd: String(r.window_end),
     watermark: r.watermark ? String(r.watermark) : null,
-    status: r.status as 'success' | 'failed' | 'blocked',
+    status: r.status as 'success' | 'partial' | 'failed' | 'blocked',
     fetchedCount: Number(r.fetched_count),
     upsertedCount: Number(r.upserted_count),
     adjustedCount: Number(r.adjusted_count),
@@ -500,22 +500,80 @@ export function exportOrdersAsCsv(orders: OrderRecordDTO[]): string {
   return lines.join('\n');
 }
 
-export async function getSyncCursor(providerId: string): Promise<string | null> {
-  const row = await getDb()
-    .prepare('SELECT cursor_end_iso FROM provider_sync_cursor WHERE provider_id = ?')
-    .bind(providerId)
-    .first<{cursor_end_iso: string}>();
-  return row?.cursor_end_iso ?? null;
+export interface JdPendingWindow {
+  windowStartIso: string;
+  windowEndIso: string;
+  nextPageIndex: number;
 }
 
-export async function setSyncCursor(providerId: string, cursorEndIso: string): Promise<void> {
+export interface JdSyncProgress {
+  cursorEndIso: string | null;
+  pending: JdPendingWindow | null;
+}
+
+export async function getJdSyncProgress(providerId: string): Promise<JdSyncProgress> {
+  const row = await getDb()
+    .prepare(
+      `SELECT cursor_end_iso, pending_window_start, pending_window_end, pending_next_page
+       FROM provider_sync_cursor WHERE provider_id = ?`
+    )
+    .bind(providerId)
+    .first<{
+      cursor_end_iso: string;
+      pending_window_start: string | null;
+      pending_window_end: string | null;
+      pending_next_page: number | null;
+    }>();
+
+  if (!row) {
+    return {cursorEndIso: null, pending: null};
+  }
+
+  const pending =
+    row.pending_window_start && row.pending_window_end && row.pending_next_page
+      ? {
+          windowStartIso: row.pending_window_start,
+          windowEndIso: row.pending_window_end,
+          nextPageIndex: row.pending_next_page,
+        }
+      : null;
+
+  return {cursorEndIso: row.cursor_end_iso ?? null, pending};
+}
+
+export async function setJdSyncProgress(
+  providerId: string,
+  progress: JdSyncProgress
+): Promise<void> {
   const now = new Date().toISOString();
+  const pending = progress.pending;
   await getDb()
     .prepare(
-      `INSERT INTO provider_sync_cursor (provider_id, cursor_end_iso, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(provider_id) DO UPDATE SET cursor_end_iso = excluded.cursor_end_iso, updated_at = excluded.updated_at`
+      `INSERT INTO provider_sync_cursor (
+        provider_id, cursor_end_iso, updated_at,
+        pending_window_start, pending_window_end, pending_next_page
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(provider_id) DO UPDATE SET
+        cursor_end_iso = excluded.cursor_end_iso,
+        updated_at = excluded.updated_at,
+        pending_window_start = excluded.pending_window_start,
+        pending_window_end = excluded.pending_window_end,
+        pending_next_page = excluded.pending_next_page`
     )
-    .bind(providerId, cursorEndIso, now)
+    .bind(
+      providerId,
+      progress.cursorEndIso && progress.cursorEndIso !== '1970-01-01T00:00:00.000Z'
+        ? progress.cursorEndIso
+        : '1970-01-01T00:00:00.000Z',
+      now,
+      pending?.windowStartIso ?? null,
+      pending?.windowEndIso ?? null,
+      pending?.nextPageIndex ?? null
+    )
     .run();
+}
+
+/** @deprecated use getJdSyncProgress */
+export async function getSyncCursor(providerId: string): Promise<string | null> {
+  return (await getJdSyncProgress(providerId)).cursorEndIso;
 }

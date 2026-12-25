@@ -1,7 +1,4 @@
 import assert from 'node:assert/strict';
-import {execSync} from 'node:child_process';
-import {getPlatformProxy} from 'wrangler';
-import type {Env} from '../server/env.ts';
 import {bindWorkerContext} from '../server/db/context.ts';
 import {ensureSchemaAndSeed} from '../server/db/database.ts';
 import {buildJdSignature} from '../server/providers/jdProvider.ts';
@@ -19,24 +16,11 @@ import {
 } from '../server/ledger/ledgerService.ts';
 import {getDb} from '../server/db/context.ts';
 import {SandboxContractProvider} from '../server/providers/sandboxProvider.ts';
+import type {Env} from '../server/env.ts';
+import {bootstrapTestD1} from './test-d1-bootstrap.ts';
 
-async function bootstrapLocalD1(): Promise<Env> {
-  execSync('pnpm wrangler d1 migrations apply cashyback-db --local', {
-    stdio: 'inherit',
-    cwd: process.cwd(),
-  });
-  const proxy = await getPlatformProxy<Env>({
-    configPath: './wrangler.jsonc',
-  });
-  return {
-    ...proxy.env,
-    ENVIRONMENT: 'development',
-    SANDBOX_ENABLED: 'true',
-  };
-}
-
-async function run() {
-  const env = await bootstrapLocalD1();
+export async function runContractTests(envIn?: Env) {
+  const env = envIn ?? (await bootstrapTestD1());
   bindWorkerContext(env);
   await ensureSchemaAndSeed();
 
@@ -165,7 +149,10 @@ async function run() {
   console.log('ALL CONTRACT & SECURITY VERIFICATIONS PASSED.');
 }
 
-run().catch((err) => {
-  console.error('Verification failed:', err);
-  process.exit(1);
-});
+const isMain = import.meta.url === `file://${process.argv[1]}`;
+if (isMain) {
+  runContractTests().catch((err) => {
+    console.error('Verification failed:', err);
+    process.exit(1);
+  });
+}
