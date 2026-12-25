@@ -1,4 +1,4 @@
-import {parseJdConfig} from '../config/jdConfig.ts';
+import {isJdConfigured, parseJdConfig} from '../config/jdConfig.ts';
 import type {Env} from '../env.ts';
 import {
   getJdSyncProgress,
@@ -527,5 +527,5 @@ export async function runJdBoundedSync(
 
 export function isJdConfiguredEarly(env: Env): boolean {
   const cfg = parseJdConfig(env.JD_CONFIG);
-  return Boolean(cfg?.appKey && cfg?.appSecret && cfg?.siteId);
+  return isJdConfigured(cfg);
 }

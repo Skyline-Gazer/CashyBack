@@ -17,15 +17,17 @@
 JSON 结构（单行 Secret 值）：
 
 ```json
-{"appKey":"<联盟应用 App Key>","appSecret":"<App Secret>","siteId":"<推广站点 ID>"}
+{"appKey":"<App Key>","appSecret":"<App Secret>","promotionMode":"social","sceneId":2}
 ```
 
-| 字段 | 必填 | 获取路径 |
-|------|------|----------|
-| `appKey` | 是 | [京东联盟开放平台](https://union.jd.com/) → 应用管理 → 应用 Key |
-| `appSecret` | 是 | 同上 → 应用 Secret（仅保存在 Cloudflare Secret，禁止入库/前端） |
-| `siteId` | 是（转链） | 联盟后台 → 推广管理 → 网站/APP 管理 → 站点 ID |
-| `positionId` | 否 | 推广位 ID（数字字符串，可选） |
+| 字段 | 必填 | 说明 |
+|------|------|------|
+| `appKey` | 是 | 联盟开放平台应用 Key |
+| `appSecret` | 是 | 仅 Cloudflare Secret |
+| `promotionMode` | 否 | 默认 `social`（导购/PWA，`bysubunionid.get`，无需 ICP 网站 siteId） |
+| `sceneId` | 否 | 默认 `2` |
+| `siteId` | `common` 时必填 | `promotionMode=common` 时使用 |
+| `positionId` | 否 | 可选推广位 |
 
 **安全注入（Owner 无需 Wrangler CLI）**
 

@@ -5,10 +5,22 @@ import type {
   ProviderVerificationState,
 } from '../../src/shared/contracts.ts';
 import {
+  getPromotionMode,
+  getSceneId,
   isJdConfigured,
   parseJdConfig,
   type JdConfig,
 } from '../config/jdConfig.ts';
+import {
+  extractPromotionWrapper,
+  innerResultToConvertFailure,
+  isJdRetailProductPageUrl,
+  JD_METHOD_BYSUBUNIONID,
+  JD_METHOD_COMMON,
+  parseJdPromotionInner,
+  pickClickUrl,
+  type JdPromotionApiFailure,
+} from './jdPromotion.ts';
 import type {Env} from '../env.ts';
 import {JD_PAGE_SIZE} from '../sync/jdSyncConstants.ts';
 import {isDomainInAllowlist, resolveAllowlistedShortUrl} from '../security/guards.ts';
@@ -139,7 +151,7 @@ export class JdUnionProvider implements AffiliateProvider {
   readonly dataOrigin = 'provider_api' as const;
   readonly supportedDomains = JD_DOMAINS;
   readonly note =
-    'P0 真实联盟适配器（网关 https://api.jd.com/routerjson；jd.union.open.promotion.common.get / order.row.query）。';
+    'P0 真实联盟适配器（默认 bysubunionid.get 导购转链；可选 common.get；订单 order.row.query）。';
 
   readonly capabilities: ProviderCapabilities = {
     detect: true,
@@ -169,12 +181,16 @@ export class JdUnionProvider implements AffiliateProvider {
 
   getCredentialSummary(): ProviderCredentialSummary {
     const creds = getJdConfig(this.env);
-    const maskedSite = creds?.siteId ? `Site ***${creds.siteId.slice(-4)}` : '未配置 SiteID';
+    const mode = creds ? getPromotionMode(creds) : 'social';
+    const maskedSite = creds?.siteId ? `Site ***${creds.siteId.slice(-4)}` : '—';
     return {
       hasAppKey: Boolean(creds?.appKey),
       hasAppSecret: Boolean(creds?.appSecret),
-      hasSiteOrPositionId: Boolean(creds?.siteId),
-      attributionLabel: maskedSite,
+      hasSiteOrPositionId: mode === 'common' ? Boolean(creds?.siteId) : Boolean(creds?.positionId),
+      attributionLabel:
+        mode === 'social'
+          ? `social / sceneId ${creds ? getSceneId(creds) : 2}`
+          : `common / ${maskedSite}`,
     };
   }
 
@@ -255,16 +271,180 @@ export class JdUnionProvider implements AffiliateProvider {
     }
   }
 
+  private failureFromPromotionApi(f: JdPromotionApiFailure): ProviderConvertResult {
+    return {
+      ok: false,
+      code: f.code,
+      message: f.message,
+      nextStep: f.nextStep,
+    };
+  }
+
+  private async invokePromotionMethod(
+    method: string,
+    promotionCodeReq: Record<string, unknown>
+  ): Promise<
+    | {ok: true; clickURL: string}
+    | {ok: false; failure: JdPromotionApiFailure}
+  > {
+    const apiRes = await this.callJdApi(method, {promotionCodeReq});
+    if (apiRes.ok === false) {
+      return {
+        ok: false,
+        failure: {
+          ok: false,
+          code: apiRes.code,
+          message: apiRes.message,
+          nextStep:
+            apiRes.code === 'PROVIDER_PERMISSION_DENIED'
+              ? `接口：${method}。请向京东联盟申请对应 API 权限（导购媒体常用 ${JD_METHOD_BYSUBUNIONID}）。`
+              : '请稍后重试，或先通过原商品链接访问（非推广链接）。',
+        },
+      };
+    }
+
+    const getResult = extractPromotionWrapper(apiRes.payload, method);
+    if (!getResult) {
+      return {
+        ok: false,
+        failure: {
+          ok: false,
+          code: 'UPSTREAM_FAILURE',
+          message: '京东联盟返回了无法解析的响应结构。',
+          nextStep: '请检查接口版本或稍后重试。',
+        },
+      };
+    }
+
+    const parsedResult = parseJdPromotionInner(getResult);
+    if (!parsedResult) {
+      return {
+        ok: false,
+        failure: {
+          ok: false,
+          code: 'UPSTREAM_FAILURE',
+          message: '京东联盟响应 JSON 解析失败。',
+          nextStep: '请稍后重试。',
+        },
+      };
+    }
+
+    if (parsedResult.code !== 200) {
+      return {ok: false, failure: innerResultToConvertFailure(method, parsedResult)};
+    }
+
+    const clickURL = pickClickUrl(parsedResult.data);
+    if (!clickURL) {
+      return {
+        ok: false,
+        failure: {
+          ok: false,
+          code: 'UPSTREAM_FAILURE',
+          message: '京东联盟未返回 clickURL 长链接。',
+          nextStep: '请稍后重试或联系联盟核查媒体转链权限。',
+        },
+      };
+    }
+
+    return {ok: true, clickURL};
+  }
+
+  private async convertViaBysubunionid(
+    creds: JdConfig,
+    resolvedUrl: string
+  ): Promise<ProviderConvertResult | null> {
+    const primaryScene = getSceneId(creds);
+    const scenes: Array<1 | 2> =
+      primaryScene === 2 ? [2, 1] : [primaryScene];
+
+    let lastFailure: JdPromotionApiFailure | null = null;
+
+    for (const sceneId of scenes) {
+      if (sceneId === 1 && isJdRetailProductPageUrl(resolvedUrl)) {
+        continue;
+      }
+
+      const promotionCodeReq: Record<string, unknown> = {
+        materialId: resolvedUrl,
+        chainType: 1,
+        sceneId,
+      };
+      if (creds.positionId) {
+        promotionCodeReq.positionId = Number(creds.positionId);
+      }
+
+      const result = await this.invokePromotionMethod(JD_METHOD_BYSUBUNIONID, promotionCodeReq);
+      if (result.ok) {
+        return this.successConvert(resolvedUrl, result.clickURL, 'bysubunionid');
+      }
+      lastFailure = result.failure;
+      if (!result.failure.retryableSceneFallback) {
+        break;
+      }
+    }
+
+    if (lastFailure) {
+      return this.failureFromPromotionApi(lastFailure);
+    }
+    return null;
+  }
+
+  private async convertViaCommon(
+    creds: JdConfig,
+    resolvedUrl: string
+  ): Promise<ProviderConvertResult> {
+    const promotionCodeReq: Record<string, unknown> = {
+      materialId: resolvedUrl,
+      siteId: creds.siteId,
+      chainType: 1,
+    };
+    if (creds.positionId) {
+      promotionCodeReq.positionId = Number(creds.positionId);
+    }
+
+    const result = await this.invokePromotionMethod(JD_METHOD_COMMON, promotionCodeReq);
+    if (result.ok) {
+      return this.successConvert(resolvedUrl, result.clickURL, 'common');
+    }
+    return this.failureFromPromotionApi(result.failure);
+  }
+
+  private successConvert(
+    resolvedUrl: string,
+    clickURL: string,
+    via: 'bysubunionid' | 'common'
+  ): ProviderConvertResult {
+    const skuId = extractJdSku(resolvedUrl);
+    return {
+      ok: true,
+      promotionUrl: clickURL,
+      deepLink: skuId
+        ? `openapp.jdmobile://virtual?params=${encodeURIComponent(JSON.stringify({category: 'jump', des: 'm', url: clickURL}))}`
+        : null,
+      materialTitle: skuId ? `京东商品 #${skuId}` : '京东推广商品',
+      materialId: skuId,
+      estimatedCommission: null,
+      currency: 'CNY',
+      source: 'provider_api',
+      notice:
+        via === 'bysubunionid'
+          ? '由京东联盟 bysubunionid.get 生成推广链接（优先 clickURL）。是否计佣以联盟订单查询与结算规则为准，接口成功不代表已结算佣金。'
+          : '由京东联盟 common.get 生成推广链接。是否计佣以联盟订单与结算规则为准。',
+    };
+  }
+
   async convert(materialUrl: string, _rawText?: string): Promise<ProviderConvertResult> {
     const creds = getJdConfig(this.env);
     if (!isJdConfigured(creds)) {
+      const mode = creds ? getPromotionMode(creds) : 'social';
       return {
         ok: false,
         code: 'PROVIDER_NOT_CONFIGURED',
         message:
-          '京东联盟真实 API 凭证尚未配置（Worker Secret JD_CONFIG 需包含 appKey、appSecret、siteId）。',
-        nextStep:
-          '在 Cloudflare Workers 设置 JD_CONFIG Secret，或使用沙箱测试链接验证全流程。',
+          mode === 'common'
+            ? '京东联盟 common 模式需 JD_CONFIG 含 appKey、appSecret、siteId。'
+            : '京东联盟 social 模式需 JD_CONFIG 含 appKey、appSecret（默认 bysubunionid.get）。',
+        nextStep: '在 Cloudflare Workers 设置 JD_CONFIG Secret，参见 README。',
       };
     }
 
@@ -275,83 +455,22 @@ export class JdUnionProvider implements AffiliateProvider {
       resolvedUrl = safe.finalUrl;
     }
 
-    const promotionCodeReq: Record<string, unknown> = {
-      materialId: resolvedUrl,
-      siteId: creds!.siteId,
-    };
-    if (creds!.positionId) {
-      promotionCodeReq.positionId = Number(creds!.positionId);
+    const mode = getPromotionMode(creds!);
+    if (mode === 'common') {
+      return this.convertViaCommon(creds!, resolvedUrl);
     }
 
-    const apiRes = await this.callJdApi('jd.union.open.promotion.common.get', {
-      promotionCodeReq,
-    });
-
-    if (apiRes.ok === false) {
-      return {
-        ok: false,
-        code: apiRes.code,
-        message: apiRes.message,
-        nextStep:
-          apiRes.code === 'PROVIDER_PERMISSION_DENIED'
-            ? '请前往京东联盟开放平台核查 AppKey/Secret 与 promotion.common.get 接口权限。'
-            : '请稍后重试，或先通过下方原链接访问商品（非推广链接）。',
-      };
+    const socialRes = await this.convertViaBysubunionid(creds!, resolvedUrl);
+    if (socialRes) {
+      return socialRes;
     }
 
-    const wrapper = apiRes.payload.jd_union_open_promotion_common_get_responce as
-      | {getResult?: string}
-      | undefined;
-    if (!wrapper?.getResult) {
-      return {
-        ok: false,
-        code: 'UPSTREAM_FAILURE',
-        message: '京东联盟返回了无法解析的响应结构。',
-        nextStep: '请检查接口版本或稍后重试。',
-      };
-    }
-
-    let parsedResult: {code?: number; message?: string; data?: {clickURL?: string; jCommand?: string}};
-    try {
-      parsedResult = JSON.parse(wrapper.getResult);
-    } catch {
-      return {
-        ok: false,
-        code: 'UPSTREAM_FAILURE',
-        message: '京东联盟响应 JSON 解析失败。',
-        nextStep: '请稍后重试。',
-      };
-    }
-
-    if (parsedResult.code !== 200 || !parsedResult.data?.clickURL) {
-      const msg = parsedResult.message || '该商品当前不支持联盟推广转链';
-      const notPromotable =
-        parsedResult.code === 2001901 ||
-        msg.includes('非联盟') ||
-        msg.includes('不支持') ||
-        msg.includes('无推广');
-      return {
-        ok: false,
-        code: notPromotable ? 'NOT_PROMOTABLE' : 'UPSTREAM_FAILURE',
-        message: `${msg} (code: ${parsedResult.code ?? 'unknown'})`,
-        nextStep: '该物料可能未加入京东联盟推广计划，可直接使用原链接购买（无返佣）。',
-      };
-    }
-
-    const skuId = extractJdSku(resolvedUrl);
     return {
-      ok: true,
-      promotionUrl: parsedResult.data.clickURL,
-      deepLink: skuId
-        ? `openapp.jdmobile://virtual?params=${encodeURIComponent(JSON.stringify({category: 'jump', des: 'm', url: parsedResult.data.clickURL}))}`
-        : null,
-      materialTitle: skuId ? `京东商品 #${skuId}` : '京东推广商品',
-      materialId: skuId,
-      estimatedCommission: null,
-      currency: 'CNY',
-      source: 'provider_api',
-      notice:
-        '已由京东联盟官方接口生成推广链接。实际是否可追踪及计佣以京东联盟自购规则、优惠券叠加与最终结算为准。',
+      ok: false,
+      code: 'UPSTREAM_FAILURE',
+      message: '社交导购转链未完成（sceneId 回退不可用）。',
+      nextStep:
+        'sceneId=1 仅支持联盟商品 ID/链接，不能将京东 SKU 当作联盟商品 ID；请确认 sceneId=2 权限或联系联盟开通 bysubunionid 场景。',
     };
   }
 
