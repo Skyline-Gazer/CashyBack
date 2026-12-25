@@ -20,6 +20,8 @@ pnpm dev
 
 浏览器打开 Wrangler 提示的本地地址。本地管理后台在 `/admin` 使用 `.dev.vars` 中的 `LOCAL_DEV_ADMIN_SECRET`。
 
+已部署生产实例见 [docs/PRODUCTION.md](docs/PRODUCTION.md)（`https://cashback.q9m3.com`）。
+
 ## 部署到 Cloudflare（Owner 操作）
 
 1. Fork 本仓库并连接 **Workers Builds**（构建命令：`pnpm run build`，兼容日期见 `wrangler.jsonc`）。
