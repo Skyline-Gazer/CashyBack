@@ -7,9 +7,9 @@ import {
   upsertSyncedOrders,
 } from '../ledger/ledgerService.ts';
 import type {JdUnionProvider} from '../providers/jdProvider.ts';
-import type {NormalizedSyncedOrder} from '../providers/types.ts';
 import {
   DEFAULT_LOOKBACK_MS,
+  JD_PAGE_SIZE,
   MAX_JD_API_REQUESTS_PER_RUN,
   MAX_ORDER_ROWS_UPSERT_PER_RUN,
   MAX_WINDOW_MS,
@@ -29,9 +29,21 @@ export interface WindowWorkItem {
   startPageIndex: number;
 }
 
+export interface OrderUpsertBudget {
+  remaining: number;
+}
+
+export function createOrderUpsertBudget(
+  max = MAX_ORDER_ROWS_UPSERT_PER_RUN
+): OrderUpsertBudget {
+  return {remaining: max};
+}
+
 export interface WindowSyncResult {
   outcome: 'completed' | 'partial' | 'failed';
-  orders: NormalizedSyncedOrder[];
+  fetchedCount: number;
+  upsertedCount: number;
+  adjustedCount: number;
   requestsUsed: number;
   nextPageIndex: number | null;
   errorMessage?: string;
@@ -87,49 +99,142 @@ export function buildManualSyncQueue(windowHours: number, now: Date): WindowWork
   return chunkTimeWindows(start, now).reverse();
 }
 
+function mayFetchNextPage(orderBudget: OrderUpsertBudget): boolean {
+  if (orderBudget.remaining <= 0) return false;
+  if (orderBudget.remaining >= JD_PAGE_SIZE) return true;
+  return orderBudget.remaining > 0;
+}
+
 /**
- * Sync one time window with pagination, respecting API request budget.
+ * Sync one time window: one JD API page at a time, upsert full pages only.
  */
 export async function syncJdWindowWithBudget(
   jd: JdUnionProvider,
   item: WindowWorkItem,
-  budget: RequestBudget
+  budget: RequestBudget,
+  orderBudget: OrderUpsertBudget
 ): Promise<WindowSyncResult> {
-  const pageResult = await jd.fetchOrderWindowPages(
-    item.windowStartIso,
-    item.windowEndIso,
-    item.startPageIndex,
-    budget.remaining
-  );
+  let pageIndex = item.startPageIndex;
+  let fetchedCount = 0;
+  let upsertedCount = 0;
+  let adjustedCount = 0;
+  let requestsUsed = 0;
 
-  budget.used += pageResult.requestsUsed;
-  budget.remaining -= pageResult.requestsUsed;
+  while (true) {
+    if (budget.remaining <= 0) {
+      return {
+        outcome: 'partial',
+        fetchedCount,
+        upsertedCount,
+        adjustedCount,
+        requestsUsed,
+        nextPageIndex: pageIndex,
+        errorMessage: 'API 请求预算已用尽',
+      };
+    }
+    if (!mayFetchNextPage(orderBudget)) {
+      return {
+        outcome: 'partial',
+        fetchedCount,
+        upsertedCount,
+        adjustedCount,
+        requestsUsed,
+        nextPageIndex: pageIndex,
+        errorMessage: '订单写入预算已用尽',
+      };
+    }
 
-  if (pageResult.outcome === 'failed') {
-    return {
-      outcome: 'failed',
-      orders: [],
-      requestsUsed: pageResult.requestsUsed,
-      nextPageIndex: null,
-      errorMessage: pageResult.errorMessage,
-    };
+    const pageResult = await jd.fetchOrderWindowPages(
+      item.windowStartIso,
+      item.windowEndIso,
+      pageIndex,
+      1
+    );
+    requestsUsed += pageResult.requestsUsed;
+    budget.used += pageResult.requestsUsed;
+    budget.remaining -= pageResult.requestsUsed;
+
+    if (pageResult.outcome === 'failed') {
+      return {
+        outcome: 'failed',
+        fetchedCount,
+        upsertedCount,
+        adjustedCount,
+        requestsUsed,
+        nextPageIndex: null,
+        errorMessage: pageResult.errorMessage,
+      };
+    }
+
+    const pageOrders = pageResult.orders;
+    if (pageOrders.length > orderBudget.remaining) {
+      return {
+        outcome: 'partial',
+        fetchedCount,
+        upsertedCount,
+        adjustedCount,
+        requestsUsed,
+        nextPageIndex: pageIndex,
+        errorMessage: `本页 ${pageOrders.length} 条超出剩余写入预算 ${orderBudget.remaining}，下次从第 ${pageIndex} 页重试`,
+      };
+    }
+
+    if (pageOrders.length > 0) {
+      const stats = await upsertSyncedOrders('jd', pageOrders);
+      orderBudget.remaining -= pageOrders.length;
+      fetchedCount += pageOrders.length;
+      upsertedCount += stats.upsertedCount;
+      adjustedCount += stats.adjustedCount;
+    }
+
+    if (pageResult.outcome === 'completed') {
+      return {
+        outcome: 'completed',
+        fetchedCount,
+        upsertedCount,
+        adjustedCount,
+        requestsUsed,
+        nextPageIndex: null,
+      };
+    }
+
+    const nextPage = pageResult.nextPageIndex;
+    if (nextPage == null) {
+      return {
+        outcome: 'partial',
+        fetchedCount,
+        upsertedCount,
+        adjustedCount,
+        requestsUsed,
+        nextPageIndex: pageIndex,
+        errorMessage: '分页状态异常',
+      };
+    }
+    pageIndex = nextPage;
+
+    if (!mayFetchNextPage(orderBudget)) {
+      return {
+        outcome: 'partial',
+        fetchedCount,
+        upsertedCount,
+        adjustedCount,
+        requestsUsed,
+        nextPageIndex: pageIndex,
+        errorMessage: '订单写入预算已用尽',
+      };
+    }
+    if (budget.remaining <= 0) {
+      return {
+        outcome: 'partial',
+        fetchedCount,
+        upsertedCount,
+        adjustedCount,
+        requestsUsed,
+        nextPageIndex: pageIndex,
+        errorMessage: 'API 请求预算已用尽',
+      };
+    }
   }
-
-  if (pageResult.outcome === 'partial') {
-    return {
-      outcome: 'partial',
-      orders: pageResult.orders,
-      requestsUsed: pageResult.requestsUsed,
-      nextPageIndex: pageResult.nextPageIndex,
-    };
-  }
-
-  return {
-    outcome: 'completed',
-    orders: pageResult.orders,
-    requestsUsed: pageResult.requestsUsed,
-    nextPageIndex: null,
-  };
 }
 
 const CURSOR_EPOCH = '1970-01-01T00:00:00.000Z';
@@ -243,7 +348,7 @@ export async function runJdBoundedSync(
     ? progress.cursorEndIso
     : null;
   let queueIndex = 0;
-  let orderUpsertBudget = MAX_ORDER_ROWS_UPSERT_PER_RUN;
+  const orderBudget = createOrderUpsertBudget();
 
   const attachManualMeta = (
     base: RunJdSyncResult,
@@ -266,13 +371,13 @@ export async function runJdBoundedSync(
       outcome = 'partial';
       break;
     }
-    if (orderUpsertBudget <= 0) {
+    if (orderBudget.remaining <= 0) {
       outcome = 'partial';
       break;
     }
 
     const item = queue[queueIndex]!;
-    const windowResult = await syncJdWindowWithBudget(jd, item, budget);
+    const windowResult = await syncJdWindowWithBudget(jd, item, budget, orderBudget);
 
     if (windowResult.outcome === 'failed') {
       if (recordPerWindow) {
@@ -303,53 +408,9 @@ export async function runJdBoundedSync(
       );
     }
 
-    const ordersToWrite =
-      windowResult.orders.length > orderUpsertBudget
-        ? windowResult.orders.slice(0, orderUpsertBudget)
-        : windowResult.orders;
-    const d1Truncated = ordersToWrite.length < windowResult.orders.length;
-
-    const stats = await upsertSyncedOrders('jd', ordersToWrite);
-    orderUpsertBudget -= ordersToWrite.length;
-    totalFetched += ordersToWrite.length;
-    totalUpserted += stats.upsertedCount;
-    totalAdjusted += stats.adjustedCount;
-
-    if (d1Truncated || orderUpsertBudget <= 0) {
-      outcome = 'partial';
-      if (windowResult.outcome === 'completed') {
-        windowsCompleted += 1;
-        if (recordPerWindow) {
-          await recordSyncRun({
-            providerId: 'jd',
-            source: 'provider_api',
-            windowStart: item.windowStartIso,
-            windowEnd: item.windowEndIso,
-            watermark: item.windowEndIso,
-            status: 'partial',
-            fetchedCount: ordersToWrite.length,
-            upsertedCount: stats.upsertedCount,
-            adjustedCount: stats.adjustedCount,
-            errorMessage: `D1 写入预算已用尽，本窗口尚有 ${windowResult.orders.length - ordersToWrite.length} 条未入库`,
-          });
-        }
-        return attachManualMeta(
-          {
-            outcome: 'partial',
-            message:
-              options.mode === 'manual'
-                ? `部分完成：最新时段已写入 ${ordersToWrite.length} 条，D1 单次写入上限已达，请再次手动同步续查。`
-                : `部分完成：D1 写入预算已用尽（窗口 ${item.windowStartIso}～${item.windowEndIso}）。`,
-            apiRequestsUsed: budget.used,
-            windowsCompleted,
-            totalFetched,
-            totalUpserted,
-            totalAdjusted,
-          },
-          queueIndex + 1
-        );
-      }
-    }
+    totalFetched += windowResult.fetchedCount;
+    totalUpserted += windowResult.upsertedCount;
+    totalAdjusted += windowResult.adjustedCount;
 
     if (windowResult.outcome === 'partial') {
       if (recordPerWindow) {
@@ -360,9 +421,9 @@ export async function runJdBoundedSync(
           windowEnd: item.windowEndIso,
           watermark: null,
           status: 'partial',
-          fetchedCount: windowResult.orders.length,
-          upsertedCount: stats.upsertedCount,
-          adjustedCount: stats.adjustedCount,
+          fetchedCount: windowResult.fetchedCount,
+          upsertedCount: windowResult.upsertedCount,
+          adjustedCount: windowResult.adjustedCount,
           errorMessage: `窗口未完整拉取，下次从第 ${windowResult.nextPageIndex} 页续传（已用 ${budget.used} 次 API）`,
         });
       }
@@ -405,9 +466,9 @@ export async function runJdBoundedSync(
         windowEnd: item.windowEndIso,
         watermark: item.windowEndIso,
         status: 'success',
-        fetchedCount: windowResult.orders.length,
-        upsertedCount: stats.upsertedCount,
-        adjustedCount: stats.adjustedCount,
+        fetchedCount: windowResult.fetchedCount,
+        upsertedCount: windowResult.upsertedCount,
+        adjustedCount: windowResult.adjustedCount,
         errorMessage: null,
       });
     }
@@ -421,6 +482,10 @@ export async function runJdBoundedSync(
     }
 
     if (budget.remaining <= 0 && queueIndex < queue.length - 1) {
+      outcome = 'partial';
+      break;
+    }
+    if (orderBudget.remaining <= 0 && queueIndex < queue.length - 1) {
       outcome = 'partial';
       break;
     }

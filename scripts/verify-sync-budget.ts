@@ -9,10 +9,16 @@ import {
   buildManualSyncQueue,
   chunkTimeWindows,
   createBudget,
+  createOrderUpsertBudget,
   runJdBoundedSync,
   syncJdWindowWithBudget,
 } from '../server/sync/jdBoundedSync.ts';
-import {DEFAULT_LOOKBACK_MS, MAX_JD_API_REQUESTS_PER_RUN} from '../server/sync/jdSyncConstants.ts';
+import {
+  DEFAULT_LOOKBACK_MS,
+  JD_PAGE_SIZE,
+  MAX_JD_API_REQUESTS_PER_RUN,
+  MAX_ORDER_ROWS_UPSERT_PER_RUN,
+} from '../server/sync/jdSyncConstants.ts';
 import type {Env} from '../server/env.ts';
 import {bootstrapTestD1} from './test-d1-bootstrap.ts';
 import type {NormalizedSyncedOrder} from '../server/providers/types.ts';
@@ -143,15 +149,16 @@ export async function runSyncBudgetTests(envIn?: Env) {
   });
 
   const budget = createBudget(10);
+  const orderBudget = createOrderUpsertBudget();
   const item = {
     windowStartIso: '2026-12-25T10:00:00.000Z',
     windowEndIso: '2026-12-25T11:00:00.000Z',
     startPageIndex: 5,
   };
-  const resumed = await syncJdWindowWithBudget(jdResume, item, budget);
+  const resumed = await syncJdWindowWithBudget(jdResume, item, budget, orderBudget);
   assert.equal(resumed.outcome, 'completed');
   assert.equal(resumeCalls, 2);
-  assert.equal(resumed.orders.length, 2);
+  assert.equal(resumed.fetchedCount, 2);
 
   // --- Manual sync does not move auto cursor ---
   const cursorBefore = '2026-12-24T06:00:00.000Z';
@@ -226,6 +233,74 @@ export async function runSyncBudgetTests(envIn?: Env) {
 
   const queue = buildAutoSyncQueue({cursorEndIso: cursorBefore, pending: null}, base);
   assert.ok(queue.length > 0 && queue.length < 72);
+
+  assert.equal(MAX_ORDER_ROWS_UPSERT_PER_RUN % JD_PAGE_SIZE, 0);
+
+  // --- 500 orders in one window: multi-run cron, no gaps or duplicate upserts ---
+  const heavyWinStart = '2026-12-20T08:00:00.000Z';
+  const heavyWinEnd = '2026-12-20T09:00:00.000Z';
+  await getDb().prepare('DELETE FROM orders WHERE provider_id = ?').bind('jd').run();
+  await getDb().prepare('DELETE FROM order_adjustments WHERE provider_id = ?').bind('jd').run();
+  await getDb().prepare('DELETE FROM provider_sync_cursor WHERE provider_id = ?').bind('jd').run();
+  await getDb()
+    .prepare(
+      `INSERT INTO provider_sync_cursor (
+        provider_id, cursor_end_iso, updated_at,
+        pending_window_start, pending_window_end, pending_next_page
+      ) VALUES ('jd', '1970-01-01T00:00:00.000Z', ?, ?, ?, 1)`
+    )
+    .bind(new Date().toISOString(), heavyWinStart, heavyWinEnd)
+    .run();
+
+  const totalPages = 10;
+  const makePage = (pageIndex: number) =>
+    Array.from({length: JD_PAGE_SIZE}, (_, i) =>
+      mockOrder(`H${pageIndex}-${i}`)
+    );
+
+  let runUpsertedSum = 0;
+  for (let cronRun = 0; cronRun < 4; cronRun++) {
+    const jdHeavy = new JdUnionProvider(env);
+    jdHeavy.setOrderPageFetcherForTests(async (_s, _e, pageIndex) => ({
+      ok: true as const,
+      orders: makePage(pageIndex),
+      hasMore: pageIndex < totalPages,
+    }));
+
+    const heavyResult = await runJdBoundedSync(env, jdHeavy, {
+      mode: 'cron',
+      updateAutoProgress: true,
+    });
+    runUpsertedSum += heavyResult.totalUpserted;
+    if (heavyResult.outcome === 'completed') break;
+  }
+
+  const orderCount = await getDb()
+    .prepare(`SELECT COUNT(*) as c FROM orders WHERE provider_id = 'jd'`)
+    .first<{c: number}>();
+  assert.equal(orderCount?.c, totalPages * JD_PAGE_SIZE);
+  assert.equal(runUpsertedSum, totalPages * JD_PAGE_SIZE);
+
+  const adjCount = await getDb()
+    .prepare(`SELECT COUNT(*) as c FROM order_adjustments WHERE provider_id = 'jd'`)
+    .first<{c: number}>();
+  assert.equal(adjCount?.c, 0);
+
+  const progressHeavy = await getJdSyncProgress('jd');
+  assert.equal(progressHeavy.pending, null);
+  assert.equal(progressHeavy.cursorEndIso, heavyWinEnd);
+
+  const jdHeavyIdle = new JdUnionProvider(env);
+  jdHeavyIdle.setOrderPageFetcherForTests(async () => ({
+    ok: true,
+    orders: [],
+    hasMore: false,
+  }));
+  const idleRun = await runJdBoundedSync(env, jdHeavyIdle, {
+    mode: 'cron',
+    updateAutoProgress: true,
+  });
+  assert.equal(idleRun.totalUpserted, 0);
 
   console.log('ALL SYNC BUDGET & CURSOR VERIFICATIONS PASSED.');
 }
